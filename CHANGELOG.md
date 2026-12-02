@@ -18,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Booking page missed events with wrapped lines** — availability used its own iCal reader, which didn't unwrap folded lines, so an event whose dates were wrapped onto a second line didn't block its nights. It now uses the same parser as the dashboard
 - **Turnarounds mixed up between properties** — turnaround days were tracked one per date across all properties, so with more than one property a checkout could hide another property's same-day swap, a "new guest arriving" reminder could be dropped, and the month calendar could show a turnaround dot belonging to a property that wasn't selected. Turnarounds are now tracked per property — closes #61
 - **One failing request could stop the server** — an unexpected error while handling any request ended the whole process, taking the dashboard and booking page down until it was restarted. The failing request now gets an error response, the error is logged with its details, and the server keeps running
+- **An empty calendar was reported as an error** — when a platform had no bookings at all, the dashboard showed "Some calendars had issues" with "previously had N booking(s) but now returns empty — possible broken sync or expired iCal URL", and the warning never went away until a new booking arrived. A well-formed calendar with no events is now treated as normal. Failed fetches, error pages instead of a calendar, and cached data served while a platform is down are still reported
 
 ## [1.4.0] — 2026-11-11
 
