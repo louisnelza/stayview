@@ -156,6 +156,16 @@ If `bookings.json` can't be read after an edit — a missing comma, a stray brac
 | **Booking.com** | Property → Calendar → Export calendar |
 | **Lekkeslaap** | Supplier dashboard → Calendar → iCal export |
 
+## Security
+
+- **Dashboard password:** set `ADMIN_PASSWORD` in `.env` (or `config.txt`). The dashboard and everything behind it (bookings, guest details, calendar status, `/debug`) then asks for it via your browser. Any user name works.
+- **No password set:** those routes only answer requests from the same computer. Opening the dashboard from your phone needs `ADMIN_PASSWORD`.
+- **Guests:** `/book`, `/api/property`, `/api/availability` and `POST /api/book` stay public. Booking requests are size-limited, validated and rate-limited per address (10 per hour).
+- **Use HTTPS** if the app is reachable from the internet (for example Caddy or nginx in front, with `HOST=127.0.0.1`). Basic authentication sends the password in clear text over plain HTTP. If the proxy passes `X-Forwarded-For`, set `TRUST_PROXY=1`.
+- **Wrong passwords** are limited to 10 per address per 15 minutes.
+- `/debug` no longer shows your private iCal links.
+- Run the checks with `npm test`.
+
 ## Deploying to a Raspberry Pi
 
 Run StayView as a systemd service so it starts on boot and is restarted automatically if it ever stops.

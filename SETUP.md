@@ -78,6 +78,7 @@ Open **http://localhost:3456** in your browser.
 
 - Use the **Local** link on this computer
 - Use the **Network** link from your phone or other devices on the same WiFi
+  (this needs a password: add a line `ADMIN_PASSWORD=choose-a-long-password` to `config.txt`, restart, and enter it when your browser asks. The user name can be anything.)
 
 ---
 
