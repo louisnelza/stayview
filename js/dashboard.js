@@ -117,11 +117,6 @@ async function loadAll(force = false) {
     allBookings = [];
     const warnings = [];
 
-    // localStorage tracking to detect silently empty responses
-    let prevCounts = {};
-    try { prevCounts = JSON.parse(localStorage.getItem('stayview_counts') || '{}'); } catch(e) {}
-    const newCounts = {};
-
     for (const r of results) {
       // Stale cache — source failed but serving last known good data
       if (r.stale) {
@@ -135,22 +130,14 @@ async function loadAll(force = false) {
         warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: response was not a valid iCal feed`);
         continue;
       }
-      const parsed = parseIcal(r.data, r.name, r.propertyId || 1);
-      newCounts[r.name] = parsed.length;
-      if (parsed.length === 0 && prevCounts[r.name] > 0) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: previously had ${prevCounts[r.name]} booking(s) but now returns empty — possible broken sync or expired iCal URL`);
-      } else if (parsed.length === 0 && !r.data.includes('BEGIN:VEVENT')) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: calendar connected but contains no events`);
-      }
-      allBookings.push(...parsed);
+      // A well-formed calendar with no events is normal — the platform
+      // simply has no bookings or blocked dates right now — so it is not
+      // reported. Failed fetches and non-iCal responses are caught above.
+      allBookings.push(...parseIcal(r.data, r.name, r.propertyId || 1));
     }
 
-    // Save non-zero counts for next comparison
-    const updatedCounts = { ...prevCounts };
-    for (const [name, count] of Object.entries(newCounts)) {
-      if (count > 0) updatedCounts[name] = count;
-    }
-    try { localStorage.setItem('stayview_counts', JSON.stringify(updatedCounts)); } catch(e) {}
+    // No longer used — clear what older versions saved in this browser
+    try { localStorage.removeItem('stayview_counts'); } catch(e) {}
 
     // Load direct bookings from server
     try {
