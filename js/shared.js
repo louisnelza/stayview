@@ -260,6 +260,7 @@ function unescapeIcal(s) {
 // Format: "Reference: LS-XXXXX \nCustomer: Name \nEmail: x \nCell: y \nView at: url"
 // The link is also picked up when it isn't labelled "View at:", from the
 // summary or the description, so the card can always offer it as a link.
+// Only http(s) links are accepted, because viewUrl ends up in an href.
 function parseLekkeslaapSummary(rawSummary, description = '') {
   const text = unescapeIcal(rawSummary);
   const get = key => {
@@ -272,7 +273,7 @@ function parseLekkeslaapSummary(rawSummary, description = '') {
     name:      get('Customer'),
     email:     get('Email'),
     cell:      get('Cell'),
-    viewUrl:   get('View at') || anyUrl(text) || anyUrl(unescapeIcal(description)),
+    viewUrl:   anyUrl(get('View at') || '') || anyUrl(text) || anyUrl(unescapeIcal(description)),
   };
 }
 
