@@ -1,5 +1,6 @@
 const http = require("http");
 const https = require("https");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
@@ -479,11 +480,23 @@ function getPropertyConfig() {
   };
 }
 
-function readBody(req) {
+function readBody(req, limit = 20000) {
   return new Promise((resolve, reject) => {
     let body = "";
-    req.on("data", c => body += c);
-    req.on("end", () => resolve(body));
+    let size = 0;
+    let tooBig = false;
+    req.on("data", c => {
+      if (tooBig) return;
+      size += c.length;
+      if (size > limit) {
+        tooBig = true;
+        body = "";
+        reject(Object.assign(new Error("Request too large"), { statusCode: 413 }));
+        return;
+      }
+      body += c;
+    });
+    req.on("end", () => { if (!tooBig) resolve(body); });
     req.on("error", reject);
   });
 }
@@ -567,13 +580,112 @@ function sendJson(res, status, payload) {
 
 // ─────────────────────────────────────────────────────────────
 
-async function handleRequest(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+// ── Access control ───────────────────────────────────────────
+// Public (guests): /book, /api/property, /api/availability, POST /api/book,
+// and the /js and /css files.
+// Everything else is the owner's dashboard and its data (guest names, emails,
+// phone numbers, calendar status) and needs ADMIN_PASSWORD (HTTP Basic auth;
+// any user name). If ADMIN_PASSWORD is not set, those routes only answer
+// requests from this computer. Put HTTPS in front of the app (for example
+// Caddy or nginx) before exposing it to the internet: Basic auth sends the
+// password in clear text over plain HTTP.
 
+// Remembers recent events per key (an IP address) within a time window
+function makeCounter(windowMs) {
+  const events = new Map();
+  const recent = key => {
+    const now = Date.now();
+    const list = (events.get(key) || []).filter(t => now - t < windowMs);
+    if (list.length) events.set(key, list); else events.delete(key);
+    return list;
+  };
+  return {
+    count: key => recent(key).length,
+    add(key) {
+      const list = recent(key);
+      list.push(Date.now());
+      events.set(key, list);
+      if (events.size > 5000) for (const k of events.keys()) { if (!recent(k).length) events.delete(k); }
+      return list.length;
+    },
+  };
+}
+
+const authFailures = makeCounter(15 * 60 * 1000);   // wrong passwords per IP
+const bookingAttempts = makeCounter(60 * 60 * 1000); // POST /api/book per IP
+const MAX_AUTH_FAILURES = 10;
+const MAX_BOOKING_ATTEMPTS = 10;
+
+// The address of the client. Behind your own reverse proxy, set TRUST_PROXY=1
+// to use the address the proxy appended to X-Forwarded-For.
+function clientIp(req) {
+  if (process.env.TRUST_PROXY === "1") {
+    const parts = String(req.headers["x-forwarded-for"] || "").split(",").map(p => p.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return req.socket.remoteAddress || "unknown";
+}
+
+// True only for a direct connection from this computer. Requests that went
+// through a proxy (which adds forwarding headers) are never treated as local.
+function isLocalRequest(req) {
+  if (req.headers["x-forwarded-for"] || req.headers["forwarded"] || req.headers["x-real-ip"]) return false;
+  const a = req.socket.remoteAddress || "";
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+function passwordMatches(given, expected) {
+  const hash = v => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(hash(given), hash(expected));
+}
+
+// Returns true if the request may continue; otherwise it has already answered.
+function requireAdmin(req, res) {
+  loadConfig();
+  const expected = process.env.ADMIN_PASSWORD;
+  if (!expected) {
+    if (isLocalRequest(req)) return true;
+    sendJson(res, 403, { error: "The dashboard is only available on this computer until ADMIN_PASSWORD is set in .env or config.txt." });
+    return false;
+  }
+  const ip = clientIp(req);
+  if (authFailures.count(ip) >= MAX_AUTH_FAILURES) {
+    res.writeHead(429, { "Content-Type": "text/plain", "Retry-After": "900" });
+    res.end("Too many failed attempts. Try again in 15 minutes.");
+    return false;
+  }
+  const header = req.headers.authorization || "";
+  if (header.startsWith("Basic ")) {
+    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+    const password = decoded.slice(decoded.indexOf(":") + 1);
+    if (passwordMatches(password, expected)) return true;
+  }
+  if (header) authFailures.add(ip); // count real attempts, not the first prompt
+  res.writeHead(401, { "Content-Type": "text/plain", "WWW-Authenticate": 'Basic realm="StayView", charset="UTF-8"' });
+  res.end("Authentication required");
+  return false;
+}
+
+// Show where a calendar URL points without revealing its private token
+function maskUrl(u) {
+  try {
+    return `${new URL(u).origin}/… (${String(u).length} characters)`;
+  } catch (e) {
+    return `(set, ${String(u).length} characters)`;
+  }
+}
+
+const OWNER_ONLY_PATHS = new Set(["/", "/index.html", "/config", "/calendars", "/debug", "/last-updated", "/api/bookings"]);
+
+async function handleRequest(req, res) {
   const pathname = new URL(req.url, "http://localhost").pathname;
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (OWNER_ONLY_PATHS.has(pathname) || pathname.startsWith("/api/bookings/")) {
+    if (!requireAdmin(req, res)) return;
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Cache-Control", "no-store");
+  }
 
   if (pathname === "/config") {
     loadConfig();
@@ -653,7 +765,7 @@ async function handleRequest(req, res) {
     loadConfig();
     const icalKeys = Object.entries(process.env)
       .filter(([k]) => k.startsWith("ICAL_"))
-      .map(([k, v]) => ({ key: k, value: v, length: v.length, lastChar: v.charCodeAt(v.length - 1) }));
+      .map(([k, v]) => ({ key: k, value: maskUrl(v), length: v.length, lastChar: v.charCodeAt(v.length - 1) }));
     const propKeys = Object.keys(process.env).filter(k => k.startsWith("PROPERTY_"));
     const props = getProperties();
     const cacheStatus = Object.entries(serverSourceCache).map(([key, entry]) => ({
@@ -676,7 +788,10 @@ async function handleRequest(req, res) {
     res.end(JSON.stringify({
       icalKeys, propKeys,
       propertiesFound: props.length,
-      properties: props,
+      properties: props.map(p => ({
+        ...p,
+        sources: Object.fromEntries(Object.entries(p.sources).map(([k, v]) => [k, v ? maskUrl(v) : v])),
+      })),
       cacheStatus,
       uncachedSources,
       cacheComplete: uncachedSources.length === 0,
@@ -732,12 +847,29 @@ async function handleRequest(req, res) {
 
   // ── API: submit booking ───────────────────────────────────────
   if (pathname === "/api/book" && req.method === "POST") {
+    if (bookingAttempts.add(clientIp(req)) > MAX_BOOKING_ATTEMPTS) {
+      res.setHeader("Retry-After", "3600");
+      sendJson(res, 429, { error: "Too many booking requests. Please try again later." });
+      return;
+    }
     try {
       const body = JSON.parse(await readBody(req));
-      const { name, email, phone, guests, checkin, checkout, message } = body;
+      const { name, email, phone, checkin, checkout, message } = body;
       if (!name || !email || !checkin || !checkout) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing required fields" }));
+        return;
+      }
+      const text = (v, max) => typeof v === "string" && v.length <= max;
+      if (!text(name, 100) || !text(email, 200) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+          || (phone != null && !text(phone, 40)) || (message != null && !text(message, 2000))
+          || typeof checkin !== "string" || typeof checkout !== "string") {
+        sendJson(res, 400, { error: "Please check your details and try again" });
+        return;
+      }
+      const guests = Number(body.guests ?? 1);
+      if (!Number.isInteger(guests) || guests < 1 || guests > getPropertyConfig().max_guests) {
+        sendJson(res, 400, { error: "Invalid number of guests" });
         return;
       }
       if (!isValidYmd(checkin) || !isValidYmd(checkout)) {
@@ -752,6 +884,10 @@ async function handleRequest(req, res) {
         return;
       }
       const nights = nightsBetween(start, end);
+      if (nights > 365) {
+        sendJson(res, 400, { error: "Stays can be at most 365 nights" });
+        return;
+      }
       const cfg = getPropertyConfig();
       if (checkin < localYmd(new Date())) {
         sendJson(res, 400, { error: "Check-in date is in the past" });
@@ -782,7 +918,7 @@ async function handleRequest(req, res) {
       const booking = {
         uid: "direct-" + Date.now(),
         source: "direct",
-        name, email, phone: phone || "", guests: guests || 1,
+        name: name.trim(), email: email.trim(), phone: phone || "", guests,
         checkin, checkout, nights,
         total: cfg.nightly_rate > 0 ? cfg.nightly_rate * nights : null,
         currency: cfg.currency,
@@ -802,8 +938,10 @@ async function handleRequest(req, res) {
         sendJson(res, 503, { error: BOOKINGS_UNREADABLE_FOR_GUEST });
         return;
       }
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: e.message }));
+      if (e.statusCode === 413) res.setHeader("Connection", "close");
+      const status = e.statusCode || (e instanceof SyntaxError ? 400 : 500);
+      if (status === 500) console.error("[book] Error:", e.message);
+      sendJson(res, status, { error: status === 413 ? "Request too large" : status === 400 ? "Invalid request" : "Something went wrong. Please try again." });
     }
     return;
   }
@@ -871,8 +1009,9 @@ const server = http.createServer((req, res) => {
   });
 });
 
-const PORT = 3456;
-server.listen(PORT, '0.0.0.0', () => {
+const PORT = Number(process.env.PORT) || 3456;
+const HOST = process.env.HOST || '0.0.0.0';
+server.listen(PORT, HOST, () => {
   const { networkInterfaces } = require('os');
   const nets = networkInterfaces();
   let localIp = 'localhost';
@@ -881,7 +1020,12 @@ server.listen(PORT, '0.0.0.0', () => {
       if (net.family === 'IPv4' && !net.internal) { localIp = net.address; break; }
     }
   }
+  loadConfig();
   console.log(`\nStayView running!`);
+  if (!process.env.ADMIN_PASSWORD) {
+    console.log(`  NOTE: ADMIN_PASSWORD is not set, so the dashboard only opens on this computer.`);
+    console.log(`        Set ADMIN_PASSWORD in .env or config.txt to use it from other devices.`);
+  }
   console.log(`  Local:   http://localhost:${PORT}`);
   console.log(`  Network: http://${localIp}:${PORT}\n`);
 });

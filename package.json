@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test test/",
     "build": "pkg server.js --config package.json --output dist/stayview"
   },
   "pkg": {

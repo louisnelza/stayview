@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Security
+- **Dashboard password** (`ADMIN_PASSWORD`): the dashboard, `/config`, `/calendars`, `/debug`, `/last-updated` and `/api/bookings` (including delete) now need it. Without a password they only answer requests from the same computer, so **opening the dashboard from other devices now requires setting `ADMIN_PASSWORD`**
+- Removed the wildcard CORS headers so other websites can no longer read the API from a visitor's browser
+- `/debug` masks private iCal URLs
+- `POST /api/book`: request size limit, input validation, rate limiting; errors no longer expose internal messages
+- Failed password attempts are rate limited
+- `PORT`, `HOST` and `TRUST_PROXY` environment settings; `npm test`
+
 ### Added
 - **Platform block check for direct bookings** — the dashboard warns when an upcoming direct booking's nights aren't blocked on Airbnb or Lekkeslaap yet, and flags in red any night where a platform has its own booking (a likely double booking). Bookings blocked everywhere StayView can check get a green badge. Booking.com isn't checked, because its calendar leaves out dates closed through a sync — #77
 - **Turnaround gap per property** — `PROPERTY_N_TURNAROUND_GAP_DAYS` (or `TURNAROUND_GAP_DAYS` in the single-property format) sets how soon after a checkout an arrival triggers the "New guest arriving — confirm the unit is serviced and ready" reminder. Default 3 days; 0 turns the reminder off
