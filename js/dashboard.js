@@ -13,7 +13,85 @@ let properties       = [];   // array of { id, name, location } from /config
 let currentProperty  = 'all'; // 'all' or property id (number)
 
 // ── Turnaround state ──────────────────────────────────────────
-let turnaroundDays   = new Map(); // Map of dateStr -> { type, propertyId }
+let turnaroundDays   = new Map(); // Map of propertyId -> Map of dateStr -> { type, propertyId }
+
+// ── Direct bookings blocked on the platforms? (#77) ───────────
+let blockChecks = new Map(); // direct booking -> result of checkDirectBookingsBlocked
+
+// Platforms configured for a property, from /config. Demo properties have no
+// config, so use the platforms that appear in their bookings.
+function platformsFor(propertyId) {
+  const p = properties.find(x => x.id === propertyId);
+  if (p && Array.isArray(p.platforms)) return p.platforms;
+  return [...new Set(allBookings.filter(b => b.propertyId === propertyId && b.source !== 'direct').map(b => b.source))].sort();
+}
+
+function refreshBlockChecks() {
+  blockChecks = new Map(checkDirectBookingsBlocked(allBookings, platformsFor).map(c => [c.booking, c]));
+}
+
+// "Airbnb", "Airbnb and Lekkeslaap", "Airbnb, Booking.com and Lekkeslaap"
+function platformNames(list) {
+  const names = list.map(p => SOURCE_LABELS[p] || p);
+  return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
+// " (Fri 13 Nov)" when only some of the booking's remaining nights are affected
+function someNights(dates, check) {
+  const remaining = datesInRange(check.booking.start, check.booking.end).filter(d => d >= localYmd(today())).length;
+  return dates.length < remaining ? ` (${dates.map(d => fmtDay(parseYmd(d))).join(', ')})` : '';
+}
+
+// One line per problem: platforms still to block, and platforms with their own booking
+function blockCheckProblems(check) {
+  const lines = [];
+  for (const [p, dates] of Object.entries(check.conflicts)) {
+    lines.push({ conflict: true, text: `${SOURCE_LABELS[p] || p} has its own booking on ${dates.length === 1 ? 'this night' : 'these nights'}${someNights(dates, check)} — possible double booking` });
+  }
+  // Group platforms missing the same nights into one line
+  const byNights = new Map();
+  for (const [p, dates] of Object.entries(check.missing)) {
+    const key = dates.join(',');
+    if (!byNights.has(key)) byNights.set(key, { dates, platforms: [] });
+    byNights.get(key).platforms.push(p);
+  }
+  for (const { dates, platforms } of byNights.values()) {
+    lines.push({ conflict: false, text: `Not yet blocked on ${platformNames(platforms)}${someNights(dates, check)}` });
+  }
+  return lines;
+}
+
+function renderBlockCheckNotice() {
+  const area = document.getElementById('block-check-area');
+  const visible = new Set(visibleBookings());
+  const flagged = [...blockChecks.values()]
+    .filter(c => visible.has(c.booking) && (Object.keys(c.missing).length || Object.keys(c.conflicts).length))
+    .sort((a, b) => a.booking.start - b.booking.start);
+  if (flagged.length === 0) { area.innerHTML = ''; return; }
+  const anyConflict = flagged.some(c => Object.keys(c.conflicts).length);
+  const skipsBooking = flagged.some(c => platformsFor(c.booking.propertyId).includes('booking'));
+  const items = flagged.map(c => {
+    const b = c.booking;
+    const where = currentProperty === 'all' && properties.length > 1 ? ` · ${escHtml(propertyName(b.propertyId))}` : '';
+    const lines = blockCheckProblems(c).map(l => `<span class="${l.conflict ? 'is-conflict' : ''}">${escHtml(l.text)}</span>`).join('<br>');
+    return `<li><strong>${escHtml(b.summary || 'Direct booking')}</strong> · ${fmtDay(b.start)} → ${fmtDay(b.end)}${where}<br>${lines}</li>`;
+  }).join('');
+  area.innerHTML = `
+    <div class="error-box notice-box${anyConflict ? ' has-conflict' : ''}" role="status">
+      ${icon('alert')}
+      <div class="error-title">${flagged.length === 1 ? 'A direct booking needs' : `${flagged.length} direct bookings need`} blocking on the platforms</div>
+      <ul>${items}</ul>
+      <p>Block the nights on one platform; the others pick it up when they sync. This updates when StayView next reads the calendars.${skipsBooking ? ' Booking.com can’t be checked — its calendar doesn’t list dates it closed through a sync.' : ''}</p>
+    </div>`;
+}
+
+// Gap threshold per property comes from /config; demo properties use the default
+function refreshTurnarounds() {
+  turnaroundDays = findTurnarounds(allBookings, id => {
+    const days = (properties.find(p => p.id === id) || {}).turnaroundGapDays;
+    return Number.isInteger(days) && days >= 0 ? days : TURNAROUND_GAP_DAYS;
+  });
+}
 
 // ── Auto-refresh ──────────────────────────────────────────────
 let pollInterval    = null;   // setInterval handle
@@ -39,11 +117,6 @@ async function loadAll(force = false) {
     allBookings = [];
     const warnings = [];
 
-    // localStorage tracking to detect silently empty responses
-    let prevCounts = {};
-    try { prevCounts = JSON.parse(localStorage.getItem('stayview_counts') || '{}'); } catch(e) {}
-    const newCounts = {};
-
     for (const r of results) {
       // Stale cache — source failed but serving last known good data
       if (r.stale) {
@@ -57,47 +130,43 @@ async function loadAll(force = false) {
         warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: response was not a valid iCal feed`);
         continue;
       }
-      const parsed = parseIcal(r.data, r.name, r.propertyId || 1);
-      newCounts[r.name] = parsed.length;
-      if (parsed.length === 0 && prevCounts[r.name] > 0) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: previously had ${prevCounts[r.name]} booking(s) but now returns empty — possible broken sync or expired iCal URL`);
-      } else if (parsed.length === 0 && !r.data.includes('BEGIN:VEVENT')) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: calendar connected but contains no events`);
-      }
-      allBookings.push(...parsed);
+      // A well-formed calendar with no events is normal — the platform
+      // simply has no bookings or blocked dates right now — so it is not
+      // reported. Failed fetches and non-iCal responses are caught above.
+      allBookings.push(...parseIcal(r.data, r.name, r.propertyId || 1));
     }
 
-    // Save non-zero counts for next comparison
-    const updatedCounts = { ...prevCounts };
-    for (const [name, count] of Object.entries(newCounts)) {
-      if (count > 0) updatedCounts[name] = count;
-    }
-    try { localStorage.setItem('stayview_counts', JSON.stringify(updatedCounts)); } catch(e) {}
+    // No longer used — clear what older versions saved in this browser
+    try { localStorage.removeItem('stayview_counts'); } catch(e) {}
 
     // Load direct bookings from server
     try {
       const directRes  = await fetch('/api/bookings');
       const directData = await directRes.json();
-      directData.forEach(b => {
-        allBookings.push({
-          uid:       b.uid,
-          source:    'direct',
-          summary:   b.name,
-          start:     parseYmd(b.checkin),
-          end:       parseYmd(b.checkout),
-          nights:    b.nights,
-          isBlocked: false,
-          details:   null,
-          propertyId: b.propertyId || 1,
-          status:    b.status,
-          email:     b.email,
-          phone:     b.phone,
+      if (!directRes.ok) {
+        warnings.push(`<strong>Direct bookings</strong>: ${escHtml(directData.error || 'could not be loaded')}`);
+      } else {
+        directData.forEach(b => {
+          allBookings.push({
+            uid:       b.uid,
+            source:    'direct',
+            summary:   b.name,
+            start:     parseYmd(b.checkin),
+            end:       parseYmd(b.checkout),
+            nights:    b.nights,
+            isBlocked: false,
+            details:   null,
+            propertyId: b.propertyId || 1,
+            status:    b.status,
+            email:     b.email,
+            phone:     b.phone,
+          });
         });
-      });
+      }
     } catch(e) { console.warn('Could not load direct bookings:', e); }
 
     allBookings.sort((a, b) => a.start - b.start);
-    turnaroundDays = findTurnarounds(allBookings);
+    refreshTurnarounds();
 
     if (warnings.length) {
       document.getElementById('error-area').innerHTML =
@@ -239,6 +308,7 @@ function updateStats() {
   setNumber(document.getElementById('s-total'), real.length);
   setNumber(document.getElementById('s-active'), active);
   setNumber(document.getElementById('s-upcoming'), up30);
+  setNumber(document.getElementById('s-turn'), countTurnaroundsInMonth(turnaroundDays, now.getFullYear(), now.getMonth(), currentProperty));
   setNumber(document.getElementById('s-occ'), occ);
   document.getElementById('s-occ-sub').textContent = bookedNights + ' of 30 nights booked';
   document.getElementById('night-strip').innerHTML = strip;
@@ -294,6 +364,8 @@ function setProperty(id, el) {
 }
 
 function renderAll() {
+  refreshBlockChecks();
+  renderBlockCheckNotice();
   updateStats();
   renderTimeline();
   renderBookings();
@@ -399,7 +471,6 @@ function renderTimeline() {
         clipL && 'clip-l', clipR && 'clip-r',
         e - s < 2 && 'short',
         b.isBlocked && 'is-blocked',
-        b.provisional && 'is-provisional',
         b.end < now && 'is-past',
       ].filter(Boolean).join(' ');
       const label = b.isBlocked ? 'Blocked' : (b.summary || 'Guest');
@@ -527,9 +598,9 @@ function renderBookings() {
       lastStatus = status;
     }
     // Show turnaround banners based on booking status and turnaround map
-    if (!b.isBlocked && turnaroundDays instanceof Map) {
-      const checkoutEntry = turnaroundDays.get(localYmd(b.end));
-      const checkinEntry  = turnaroundDays.get(localYmd(b.start));
+    if (!b.isBlocked) {
+      const checkoutEntry = turnaroundOn(turnaroundDays, b.propertyId, localYmd(b.end));
+      const checkinEntry  = turnaroundOn(turnaroundDays, b.propertyId, localYmd(b.start));
       // Before checkout card — unit needs cleaning
       if (status === 'checking-out' && checkoutEntry) {
         html += checkoutEntry.type === 'swap'
@@ -541,6 +612,14 @@ function renderBookings() {
         html += `<div class="turnaround-banner">${icon('arrive')}New guest arriving — confirm the unit is serviced and ready</div>`;
       }
     }
+    // Direct booking not blocked on every platform yet (#77)
+    const blockCheck = isDirect ? blockChecks.get(b) : null;
+    if (blockCheck) {
+      for (const line of blockCheckProblems(blockCheck)) {
+        html += `<div class="turnaround-banner block-banner${line.conflict ? ' is-conflict' : ''}">${icon('alert')}${escHtml(line.text)}</div>`;
+      }
+    }
+    const blockedEverywhere = blockCheck && blockCheck.checked.length > 0 && blockCheckProblems(blockCheck).length === 0;
 
     // In 'all' view, show a single "Blocked dates" label before the first blocked entry
     if (b.isBlocked && currentView === 'all' && !blockedSectionShown) {
@@ -572,7 +651,7 @@ function renderBookings() {
           <div class="badge-row">
             <span class="badge badge-src">${escHtml(srcLabel)}</span>
             ${b.isBlocked ? '' : `<span class="badge badge-${status}">${statusLabel(b, status)}</span>`}
-            ${b.provisional ? '<span class="badge badge-provisional">Provisional</span>' : ''}
+            ${blockedEverywhere ? `<span class="badge badge-blocked-ok">Blocked on ${escHtml(platformNames(blockCheck.checked))}</span>` : ''}
             ${propName ? `<span class="badge badge-property">${escHtml(propName)}</span>` : ''}
           </div>
           ${extraDetails}
@@ -618,7 +697,7 @@ function renderCalendar() {
     el.className  = 'cal-day';
     el.textContent = d;
     if (date.getTime() === now.getTime()) el.classList.add('today');
-    if (turnaroundDays instanceof Map && turnaroundDays.has(localYmd(date))) el.classList.add('turnaround');
+    if (hasTurnaroundOn(turnaroundDays, localYmd(date), currentProperty)) el.classList.add('turnaround');
 
     const matching = on(date);
     if (matching.length > 0) {
@@ -753,7 +832,7 @@ async function confirmDelete() {
     const deletedUid = pendingDeleteUid;
     closeDeleteModal();
     allBookings = allBookings.filter(b => b.uid !== deletedUid);
-    turnaroundDays = findTurnarounds(allBookings);
+    refreshTurnarounds();
     renderAll();
   } catch(e) {
     err.textContent = 'Could not delete booking: ' + e.message;
@@ -825,9 +904,9 @@ function setMode(mode) {
     currentProperty = 'all';
     turnaroundDays = new Map();
     allBookings = makeDemoBookings();
-    turnaroundDays = findTurnarounds(allBookings);
+    refreshTurnarounds();
     console.log('[demo] allBookings count:', allBookings.length);
-    console.log('[demo] turnaroundDays:', [...turnaroundDays.keys()]);
+    console.log('[demo] turnaroundDays:', [...turnaroundDays].map(([pid, days]) => ({ pid, dates: [...days.keys()] })));
     console.log('[demo] sample starts/ends:', allBookings.slice(0,4).map(b => ({
       name: b.summary, start: localYmd(b.start),
       end: localYmd(b.end), pid: b.propertyId

@@ -18,17 +18,17 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Multi-property** — manage multiple rentals from one dashboard with a property switcher
 - **Direct booking engine** — guest-facing `/book` page so guests can book without platform commissions
 - **Manual booking capture** — add walk-in or phone bookings directly to the dashboard
+- **Platform block check** — warns when a direct booking's nights aren't blocked on Airbnb or Lekkeslaap yet, or clash with a booking there ([details](#blocking-direct-bookings-on-the-platforms))
 - **Today briefing** — a one-line summary of today's arrivals, departures and same-day turnarounds
 - **Stay timeline** — one row per property, one bar per stay, colour-coded by platform; click a bar to jump to its booking
 - **Calendar view** — colour-coded by platform with turnaround day indicators
 - **Granular booking status** — Arrives today / In house / Leaves today / In N days / Past
-- **Turnaround day indicator** — flags same-day checkout + checkin between bookings
-- **30-day occupancy stats** — night-by-night occupancy strip, guests in house, upcoming arrivals
+- **Turnaround reminders** — banners and calendar dots for checkout days, same-day swaps (one guest leaves, the next arrives) and arrivals soon after a checkout, tracked per property ([details](#turnaround-reminders))
+- **Occupancy stats** — night-by-night occupancy strip for the next 30 days, guests in house, upcoming arrivals and turnarounds this month
 - **Platform filters** — only shows filters for platforms you have configured, plus direct bookings
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
 - **Lekkeslaap guest details** — reference number, email, cell and supplier link on booking cards
-- **Provisional booking detection** — flags Lekkeslaap bookings awaiting confirmation
 - **Demo mode** — realistic sample data, works without any credentials
 - **Self-hosted** — runs on a Raspberry Pi, no cloud subscription required
 
@@ -61,6 +61,7 @@ PROPERTY_1_NIGHTLY_RATE=1200
 PROPERTY_1_CURRENCY=ZAR
 PROPERTY_1_MIN_NIGHTS=2
 PROPERTY_1_MAX_GUESTS=8
+PROPERTY_1_TURNAROUND_GAP_DAYS=3
 
 # Add a second property by uncommenting and filling in:
 # PROPERTY_2_NAME=Durban City Apartment
@@ -72,6 +73,20 @@ POLL_INTERVAL_MINUTES=120
 ```
 
 Legacy single-property format still works too — see `.env.example` for details.
+
+#### Turnaround reminders
+
+The dashboard marks the days a unit needs attention between guests, with a dot on the calendar and a banner above the booking on the day:
+
+| Reminder | When it appears |
+|---|---|
+| **Same-day turnaround** | One guest checks out and the next checks in on the same day |
+| **Checkout today** | A guest checks out and nobody arrives that day — clean and prepare the unit |
+| **New guest arriving** | A guest checks in a few days after the previous checkout — confirm the unit is still serviced and ready |
+
+How many days counts as "a few" is the **turnaround gap**, set per property with `PROPERTY_1_TURNAROUND_GAP_DAYS`, `PROPERTY_2_TURNAROUND_GAP_DAYS` and so on (`TURNAROUND_GAP_DAYS` in the single-property format). With the default of 3, an arrival up to 3 days after a checkout gets the reminder; a longer gap does not. Use a smaller number for a unit that stays clean when empty, a larger one for a unit that needs airing or a top-up clean after standing empty for a while, or 0 to turn this reminder off. Whole numbers from 0 to 30 are accepted; anything else falls back to 3. The other two reminders always appear. After changing the gap, reload the dashboard page — the Refresh button re-fetches calendars but not settings.
+
+The **Turnarounds this month** figure counts all three kinds for the current calendar month, for the property selected in the switcher.
 
 > Your `.env` file is listed in `.gitignore` and will never be committed.
 
@@ -86,6 +101,11 @@ Open `http://localhost:3456` in your browser.
 ## Direct Booking Engine
 
 Guests can book directly at `http://your-server:3456/book` without going through a platform.
+
+**Double-booking protection.** The page shows a night as taken if it is booked or blocked on any platform feed, or already has a direct booking. When a guest sends a request, the server fetches every platform feed again before accepting it:
+
+- If a platform can't be reached, its cached copy is used only if it is under an hour old. Otherwise the request is refused with "We can't confirm availability right now", rather than treating that platform's nights as free.
+- To keep the page fast, it reuses feeds fetched in the last 10 minutes. If a platform has never been read successfully, the page tells guests that some dates shown as free may already be taken.
 
 To manually capture a walk-in or phone booking, add an entry to `bookings.json` in the same folder as `server.js`:
 
@@ -110,6 +130,22 @@ To manually capture a walk-in or phone booking, add an entry to `bookings.json` 
 ```
 
 Click **Refresh** in the dashboard header to load the new booking. Direct bookings appear in purple and can be deleted from the dashboard with the bin button on their card.
+
+### Blocking direct bookings on the platforms
+
+A direct booking only exists in StayView — Airbnb, Booking.com and Lekkeslaap don't know about it, so block its nights on the platforms yourself. If your platforms import each other's calendars, blocking on one is usually enough: the others pick it up when they next sync, typically within a few hours.
+
+The dashboard checks this for you. For every upcoming direct booking it compares the nights with each platform's calendar and shows:
+
+| Shown | Meaning |
+|---|---|
+| **Not yet blocked on …** | The platform's calendar doesn't show those nights as taken yet. Block them, or wait for the platforms to sync |
+| **… has its own booking on this night — possible double booking** (red) | The platform has a guest booked on a night the direct booking also uses |
+| **Blocked on Airbnb and Lekkeslaap** (green badge) | Every platform StayView can check shows the nights as taken |
+
+Booking.com can't be checked: its calendar doesn't list dates it closed through a sync with another platform, and it labels everything it does list as "CLOSED - Not available". The check updates whenever StayView reads the calendars again — click **Refresh** after blocking. See [#77](https://github.com/louisnelza/stayview/issues/77) for options to make blocking automatic.
+
+If `bookings.json` can't be read after an edit — a missing comma, a stray bracket, or anything that isn't a list of bookings — StayView pauses direct bookings rather than risk overwriting the file. The dashboard shows a warning, guests are asked to try again later, and the file is left exactly as it is. Fix the mistake (a JSON validator will point to it) and click **Refresh**.
 
 ## Where to find your iCal URLs
 

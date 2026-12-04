@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Platform block check for direct bookings** — the dashboard warns when an upcoming direct booking's nights aren't blocked on Airbnb or Lekkeslaap yet, and flags in red any night where a platform has its own booking (a likely double booking). Bookings blocked everywhere StayView can check get a green badge. Booking.com isn't checked, because its calendar leaves out dates closed through a sync — #77
+- **Turnaround gap per property** — `PROPERTY_N_TURNAROUND_GAP_DAYS` (or `TURNAROUND_GAP_DAYS` in the single-property format) sets how soon after a checkout an arrival triggers the "New guest arriving — confirm the unit is serviced and ready" reminder. Default 3 days; 0 turns the reminder off
+- **Turnarounds this month** — a fourth figure in the occupancy panel, following the property switcher. On phones the four figures sit two by two
+
+### Removed
+- **"Provisional" badge on Lekkeslaap bookings** — a booking without guest details was badged "Provisional Booking", but Lekkeslaap's feed looks the same for confirmed, fully paid bookings, so confirmed stays were wrongly flagged. Lekkeslaap bookings without a guest name are now headed "Lekkeslaap Booking", whatever their status — closes #80
+
+### Fixed
+- **Lekkeslaap booking card with a long link** — when Lekkeslaap sent a booking with only its link (no guest name or reference), the card showed the raw URL as its heading and offered no "View on Lekkeslaap" button. A link anywhere in the event is now picked up as the button, a URL is never used as a guest name ("Lekkeslaap Booking" instead), and the `\N` line break some feeds use is read correctly, so the reference no longer swallows the rest of the text. Long references, emails and links now wrap inside the card instead of running past its edge in Chromium browsers such as Brave and Chrome
+- **A mistake in `bookings.json` could wipe all direct bookings** — if the file couldn't be read (for example a typo after editing it by hand), it was silently treated as empty, and the next direct booking saved over it, losing every booking in it. Direct bookings are now paused instead: guests are asked to try again later, the dashboard shows a warning, and the file is not touched until it is fixed. Saves also go through a temporary file, so a crash mid-save can't leave a half-written file
+- **Direct bookings when a platform is down** — the booking page and the booking check fetched every platform feed fresh and treated a feed that failed as having no bookings, so while Airbnb (say) was unreachable a guest could book nights already taken there. A booking now falls back to a cached feed under an hour old, and is otherwise refused with a "can't confirm availability" message. The booking page reuses feeds fetched in the last 10 minutes instead of hitting every platform on each visit, and says so when a platform has never been read — closes #65
+- **Booking page missed events with wrapped lines** — availability used its own iCal reader, which didn't unwrap folded lines, so an event whose dates were wrapped onto a second line didn't block its nights. It now uses the same parser as the dashboard
+- **Turnarounds mixed up between properties** — turnaround days were tracked one per date across all properties, so with more than one property a checkout could hide another property's same-day swap, a "new guest arriving" reminder could be dropped, and the month calendar could show a turnaround dot belonging to a property that wasn't selected. Turnarounds are now tracked per property — closes #61
+- **One failing request could stop the server** — an unexpected error while handling any request ended the whole process, taking the dashboard and booking page down until it was restarted. The failing request now gets an error response, the error is logged with its details, and the server keeps running
+- **An empty calendar was reported as an error** — when a platform had no bookings at all, the dashboard showed "Some calendars had issues" with "previously had N booking(s) but now returns empty — possible broken sync or expired iCal URL", and the warning never went away until a new booking arrived. A well-formed calendar with no events is now treated as normal. Failed fetches, error pages instead of a calendar, and cached data served while a platform is down are still reported
+
 ## [1.4.0] — 2026-11-11
 
 ### Added
