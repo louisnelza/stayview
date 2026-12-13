@@ -3,6 +3,9 @@
 // Depends on: js/shared.js (loaded first via <script> tag)
 
 let allBookings   = [];
+let cancelledStays = [];   // from the history; only listed on the History page
+let historySince  = null;  // local midnight of the day the history starts, or null
+let historyError  = '';    // why the history could not be loaded
 let currentFilter = 'all';
 let currentView   = 'upcoming';
 let calYear  = new Date().getFullYear();
@@ -165,6 +168,19 @@ async function loadAll(force = false) {
       }
     } catch(e) { console.warn('Could not load direct bookings:', e); }
 
+    // Stays the platforms have dropped from their feeds (#86)
+    resetHistory();
+    try {
+      const histRes  = await fetch('/api/history');
+      const histData = await histRes.json();
+      if (!histRes.ok) {
+        historyError = histData.error || 'The booking history could not be loaded.';
+        warnings.push(`<strong>Booking history</strong>: ${escHtml(historyError)}`);
+      } else {
+        addHistory(histData);
+      }
+    } catch(e) { console.warn('Could not load booking history:', e); }
+
     allBookings.sort((a, b) => a.start - b.start);
     refreshTurnarounds();
 
@@ -193,6 +209,31 @@ async function loadAll(force = false) {
   }
   btn.disabled = false;
   btn.classList.remove('is-loading');
+}
+
+function resetHistory() {
+  cancelledStays = [];
+  historySince = null;
+  historyError = '';
+}
+
+// Add past stays and blocks that are no longer in any feed. Anything still
+// in a feed is already loaded, with more detail than the history keeps.
+function addHistory({ since, bookings }) {
+  historySince = since ? parseYmd(localYmd(new Date(since))) : null;
+  const sameStay = (propertyId, source, start, end) => `${propertyId}:${source}:${start}:${end}`;
+  const loaded = new Set(allBookings.map(b => sameStay(b.propertyId, b.source, localYmd(b.start), localYmd(b.end))));
+  for (const r of bookings) {
+    if (r.status === 'booked') continue;
+    const entry = {
+      uid: null, source: r.source,
+      summary: r.isBlocked ? 'Blocked' : `${SOURCE_LABELS[r.source] || r.source} Guest`,
+      start: parseYmd(r.checkin), end: parseYmd(r.checkout), nights: r.nights,
+      isBlocked: r.isBlocked, details: null, propertyId: r.propertyId, fromHistory: true,
+    };
+    if (r.status === 'cancelled') cancelledStays.push(entry);
+    else if (!loaded.has(sameStay(r.propertyId, r.source, r.checkin, r.checkout))) allBookings.push(entry);
+  }
 }
 
 // ── Small helpers ─────────────────────────────────────────────
@@ -305,7 +346,7 @@ function updateStats() {
   }
   const occ = Math.round((bookedNights / 30) * 100);
 
-  setNumber(document.getElementById('s-total'), real.length);
+  setNumber(document.getElementById('s-total'), real.filter(b => !b.fromHistory).length);
   setNumber(document.getElementById('s-active'), active);
   setNumber(document.getElementById('s-upcoming'), up30);
   setNumber(document.getElementById('s-turn'), countTurnaroundsInMonth(turnaroundDays, now.getFullYear(), now.getMonth(), currentProperty));
@@ -370,6 +411,7 @@ function renderAll() {
   renderTimeline();
   renderBookings();
   renderCalendar();
+  renderHistory();
 }
 
 // ── Filters & view ────────────────────────────────────────────
@@ -554,6 +596,9 @@ function renderBookings() {
       if (b.isBlocked) return false;
       return b.end >= now;
     }
+    // Stays only the history still has are on the History page, unless the
+    // guest leaves today
+    if (b.fromHistory && b.end < now) return false;
     return true;
   });
 
@@ -661,7 +706,7 @@ function renderBookings() {
             <div class="nights-num">${b.nights}</div>
             <div class="nights-lbl">${b.nights === 1 ? 'night' : 'nights'}</div>
           </div>
-          ${isDirect ? `<button class="delete-btn" data-delete="${keyOf.get(b)}" title="Delete booking" aria-label="Delete booking for ${escHtml(name)}">${icon('trash')}</button>` : ''}
+          ${isDirect && !b.fromHistory ? `<button class="delete-btn" data-delete="${keyOf.get(b)}" title="Delete booking" aria-label="Delete booking for ${escHtml(name)}">${icon('trash')}</button>` : ''}
         </div>
       </article>`;
   }
@@ -758,7 +803,10 @@ document.addEventListener('scroll', hideTip, true);
 
 document.getElementById('timeline').addEventListener('click', e => {
   const bar = e.target.closest('.tl-bar');
-  if (bar) focusBooking(bar.dataset.k);
+  if (!bar) return;
+  const b = allBookings[bar.dataset.k];
+  if (b && b.fromHistory && b.end < today()) location.hash = '#history';
+  else focusBooking(bar.dataset.k);
 });
 
 // Hovering a card spotlights its bar on the timeline
@@ -791,7 +839,9 @@ function openDeleteModal(b) {
   pendingDeleteUid = b.uid;
   deleteTrigger    = document.activeElement;
   document.getElementById('delete-modal-body').innerHTML =
-    `The direct booking for <strong>${escHtml(b.summary || 'Guest')}</strong>, ${fmtDay(b.start)} → ${fmtDay(b.end)}, will be removed and its dates reopened. This can’t be undone.`;
+    `The direct booking for <strong>${escHtml(b.summary || 'Guest')}</strong>, ${fmtDay(b.start)} → ${fmtDay(b.end)}, ${b.end < today()
+      ? 'will be removed from your direct bookings. Its dates stay in the history. This can’t be undone.'
+      : 'will be removed and its dates reopened. This can’t be undone.'}`;
   document.getElementById('delete-modal-error').hidden = true;
   document.getElementById('delete-modal').style.display = 'flex';
   document.getElementById('delete-cancel-btn').focus();
@@ -863,7 +913,23 @@ function makeDemoBookings() {
     reference: ref, name, email, cell,
     viewUrl: `https://www.lekkeslaap.co.za/suppliers/bookings/quotation/${ref}`,
   });
+  // Past stays for the History page, recorded for the last 100 days
+  historySince = d(-100);
+  const past = (...args) => ({ ...b(...args), fromHistory: true });
+  cancelledStays = [past('booking', 'Booking.com Guest', -30, 3, false, null, 1)];
   return [
+    past('airbnb',     'Airbnb Guest',      -95, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -84, 2, false, null, 1),
+    past('booking',    'Booking.com Guest', -71, 7, false, null, 1),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -58, 3, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -44, 5, false, null, 1),
+    past('direct',     'Direct Guest',      -24, 2, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -12, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -88, 5, false, null, 2),
+    past('airbnb',     'Airbnb Guest',      -62, 3, false, null, 2),
+    past('airbnb',     null,                -50, 4, true,  null, 2),
+    past('booking',    'Booking.com Guest', -33, 6, false, null, 2),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -10, 2, false, null, 2),
     // Property 1 — Scottburgh Beach House
     b('lekkeslaap', 'Mia Pretorius',     -3, 3, false, ls('LS-DEMO05', 'Mia Pretorius',    'mia@example.co.za',    '+27845556666'), 1), // checks out today → same-day swap turnaround
     b('airbnb',     'Airbnb Guest',       0, 5, false, null, 1),                                                                          // checks in today → same-day swap
@@ -902,6 +968,7 @@ function setMode(mode) {
     }
     stopPolling();
     currentProperty = 'all';
+    resetHistory();
     turnaroundDays = new Map();
     allBookings = makeDemoBookings();
     refreshTurnarounds();
@@ -970,6 +1037,7 @@ function stopPolling() {
 
 // ── Init ──────────────────────────────────────────────────────
 
+showPage();
 renderHeroDate();
 renderTimeline();
 renderCalendar();

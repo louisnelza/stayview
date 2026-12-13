@@ -94,6 +94,42 @@ function takenNights(entries) {
   return nights;
 }
 
+// Finished stays by month for the History page, latest month first.
+// since: Date the history starts, or null. now: local midnight today.
+// Nights count in the month they fall in; a stay is listed in the month of
+// its check-in. Returns [{ year, month, days, nights, state, stays, strips }]:
+//   state  — 'current', 'complete' (over, and recorded from start to end)
+//            or 'partial' (began before the history did)
+//   strips — per property, [{ propertyId, nights: [{ date, entry }] }]
+// Partial months with nothing on record are left out; complete ones with no
+// stays are kept, because an empty month is worth seeing.
+function historyMonths(entries, propertyIds, since, now) {
+  const over  = entries.filter(b => b.nights > 0 && b.end <= now);
+  const stays = over.filter(b => !b.isBlocked);
+  const onNight = new Map();   // "propertyId:date" -> entry; stays win over blocks
+  for (const b of [...over.filter(b => b.isBlocked), ...stays]) {
+    datesInRange(b.start, b.end).forEach(d => onNight.set(`${b.propertyId}:${d}`, b));
+  }
+  const first = new Date(Math.min(now, since || now, ...stays.map(b => b.start)));
+  const sinceDay = since && localYmd(since);
+
+  const months = [];
+  for (let m = new Date(now.getFullYear(), now.getMonth(), 1); m >= new Date(first.getFullYear(), first.getMonth(), 1); m = new Date(m.getFullYear(), m.getMonth() - 1, 1)) {
+    const year = m.getFullYear(), month = m.getMonth();
+    const next = new Date(year, month + 1, 1);
+    const state = next > now ? 'current' : sinceDay && localYmd(m) >= sinceDay ? 'complete' : 'partial';
+    const strips = propertyIds.map(propertyId => ({
+      propertyId,
+      nights: datesInRange(m, next).map(d => ({ date: parseYmd(d), entry: onNight.get(`${propertyId}:${d}`) || null })),
+    }));
+    const nights = strips.reduce((n, s) => n + s.nights.filter(x => x.entry && !x.entry.isBlocked).length, 0);
+    const arrived = stays.filter(b => b.start >= m && b.start < next).sort((a, b) => b.start - a.start);
+    if (state === 'partial' && nights === 0) continue;
+    months.push({ year, month, days: strips.length ? strips[0].nights.length : 0, nights, state, stays: arrived, strips });
+  }
+  return months;
+}
+
 // Runs of open nights with a stay directly on both sides. `taken` is the
 // Set of every taken night, so a blocked night ends a run, and open nights
 // next to a block are not a gap between stays.
@@ -379,5 +415,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
 }

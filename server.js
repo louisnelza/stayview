@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
 const { KnownUidStore } = require("./booking-diff.js");
+const { BookingHistory, HistoryFileError } = require("./history.js");
 const { parseSummaryRange, summariseProperty } = require("./summary.js");
 
 // ── Config loading ───────────────────────────────────────────
@@ -236,6 +237,30 @@ loadDiskCache();
 // Every fresh (non-stale) fetch is diffed against known-uids.json.
 const knownUids = new KnownUidStore(path.join(getBaseDir(), "known-uids.json"));
 
+// Every stay and block seen is kept in bookings-history.json (#86).
+const bookingHistory = new BookingHistory(path.join(getBaseDir(), "bookings-history.json"));
+
+// Direct bookings belong to the first property unless they say otherwise
+function directBookingsOf(property, isFirst, bookings) {
+  return bookings.filter(b => (b.propertyId ? b.propertyId === property.id : isFirst));
+}
+
+function recordDirectBookings() {
+  let direct;
+  try {
+    direct = loadBookings();
+  } catch(e) {
+    if (!(e instanceof BookingsFileError)) throw e;
+    return;   // already logged; unreadable is not the same as cancelled
+  }
+  getProperties().forEach((property, i) => {
+    const bookings = directBookingsOf(property, i === 0, direct)
+      .filter(b => isValidYmd(b.checkin) && isValidYmd(b.checkout))
+      .map(b => ({ uid: b.uid, start: parseYmd(b.checkin), end: parseYmd(b.checkout), isBlocked: false }));
+    bookingHistory.record(property.id, "direct", bookings);
+  });
+}
+
 function detectBookingChanges(property, source, text) {
   const sourceKey = `${property.id}:${source}`;
   let bookings;
@@ -245,6 +270,7 @@ function detectBookingChanges(property, source, text) {
     console.warn(`  [diff] ${sourceKey} could not parse feed: ${e.message}`);
     return;
   }
+  bookingHistory.record(property.id, source, bookings);
   const result = knownUids.update(sourceKey, bookings);
   if (result.baseline) {
     console.log(`  [diff] ${sourceKey} baseline set — ${result.next.length} UID${result.next.length !== 1 ? 's' : ''} known`);
@@ -325,6 +351,7 @@ async function serverFetchAll() {
   if (properties.length === 0) return;
   console.log(`\n[server poll] Fetching ${properties.length} propert${properties.length > 1 ? 'ies' : 'y'}...`);
   try {
+    recordDirectBookings();
     await Promise.all(properties.map(fetchPropertySources));
     serverLastFetchedAt = new Date();
     console.log(`[server poll] Done at ${serverLastFetchedAt.toLocaleTimeString()}`);
@@ -376,6 +403,15 @@ function startCachePrimer() {
     }));
   }, 5 * 60 * 1000); // retry every 5 minutes
   console.log('[cache] Cache primer started — will retry uncached sources every 5 minutes');
+}
+
+// Keep the calendars and the booking history up to date whether or not
+// anyone has the dashboard open. Safe to call again once running.
+function startBackgroundRefresh() {
+  if (getProperties().length === 0) return;
+  const pollIntervalMs = getPollIntervalMs();
+  if (pollIntervalMs > 0 && !serverPollTimer) startServerPolling(pollIntervalMs);
+  startCachePrimer();
 }
 
 const HEADERS = {
@@ -587,8 +623,7 @@ function buildSummary({ from, to }) {
       const cached = serverSourceCache[`${property.id}:${platform}`];
       return { platform, text: cached ? cached.result.data : null, fetchedAt: cached ? cached.fetchedAt : null };
     }),
-    // /book sells the first property, so bookings without a propertyId are its
-    directBookings: direct && direct.filter(b => (b.propertyId ? b.propertyId === property.id : i === 0)),
+    directBookings: direct && directBookingsOf(property, i === 0, direct),
   }));
   return { from, to, complete: summaries.every(p => p.complete), properties: summaries };
 }
@@ -624,12 +659,8 @@ async function handleRequest(req, res) {
         .map(([k]) => k)
       )
     )];
-    // Start server-side polling if not already running
-    if (pollIntervalMs > 0 && hasLiveData && !serverPollTimer) {
-      startServerPolling(pollIntervalMs);
-    }
-    // Start cache primer — retries any uncached sources every 5 minutes
-    if (hasLiveData) startCachePrimer();
+    // Polling starts with the server; this covers feeds added since then
+    startBackgroundRefresh();
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ hasLiveData, pollIntervalMs, properties, activePlatforms }));
     return;
@@ -644,6 +675,7 @@ async function handleRequest(req, res) {
       // Force — fetch fresh then return updated cache
       console.log("\nFetching calendars (force refresh)...");
       try {
+        recordDirectBookings();
         const properties = getProperties();
         await Promise.all(properties.map(fetchPropertySources));
         serverLastFetchedAt = new Date();
@@ -770,6 +802,18 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // ── API: every stay and block seen so far ─────────────────────
+  if (pathname === "/api/history") {
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Only GET is supported" }); return; }
+    try {
+      sendJson(res, 200, bookingHistory.list());
+    } catch(e) {
+      if (!(e instanceof HistoryFileError)) throw e;
+      sendJson(res, 500, { error: "bookings-history.json could not be read, so past stays are not being recorded. Fix or restore the file; StayView has not changed it." });
+    }
+    return;
+  }
+
   // ── API: submit booking ───────────────────────────────────────
   if (pathname === "/api/book" && req.method === "POST") {
     try {
@@ -833,6 +877,7 @@ async function handleRequest(req, res) {
       const bookings = loadBookings();
       bookings.push(booking);
       saveBookings(bookings);
+      recordDirectBookings();
       console.log(`  [direct booking] ${name} — ${checkin} to ${checkout} (${nights} nights)`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ success: true, booking }));
@@ -878,6 +923,7 @@ async function handleRequest(req, res) {
     }
     const deleted = bookings.splice(idx, 1)[0];
     saveBookings(bookings);
+    recordDirectBookings();
     console.log(`  [direct booking] Deleted: ${deleted.name} — ${deleted.checkin} to ${deleted.checkout}`);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ success: true, deleted }));
@@ -924,4 +970,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`\nStayView running!`);
   console.log(`  Local:   http://localhost:${PORT}`);
   console.log(`  Network: http://${localIp}:${PORT}\n`);
+  startBackgroundRefresh();
 });

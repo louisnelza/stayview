@@ -20,6 +20,7 @@
       "book.html",
       "js/shared.js",
       "js/dashboard.js",
+      "js/history-page.js",
       "js/booking.js",
       "css/shared.css",
       "css/dashboard.css",

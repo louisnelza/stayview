@@ -21,3 +21,5 @@ bookings.json
 ical-cache.json
 # Booking diff engine state
 known-uids.json
+# Booking history (cannot be rebuilt from the feeds)
+bookings-history.json*
