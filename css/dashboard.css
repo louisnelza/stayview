@@ -413,6 +413,10 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
   transition: background .15s, color .15s;
 }
 .cal-nav button:hover { background: var(--surface-3); color: var(--text); }
+.cal-nav button:disabled { opacity: .35; pointer-events: none; }
+.cal-nav button[hidden] { display: none; }
+.tl-nav { align-self: center; }
+.cal-nav .tl-today { width: auto; padding: 0 12px; border-radius: 15px; font-size: 12.5px; }
 .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); row-gap: 4px; }
 .cal-dow { font-size: 10.5px; color: var(--text-3); text-align: center; padding: 0 0 8px; letter-spacing: .08em; text-transform: uppercase; }
 .cal-day {
@@ -526,6 +530,7 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
   border: 1px dashed var(--line-2); border-radius: var(--r);
   color: var(--text-3); font-size: 14px;
 }
+.history-note { margin-top: 12px; font-size: 12.5px; color: var(--text-3); text-align: center; }
 .empty b { font-family: var(--font-display); font-weight: 600; font-size: 17px; letter-spacing: -.02em; color: var(--text); }
 
 /* ── Responsive ───────────────────────────────────────────────*/

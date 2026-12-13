@@ -29,6 +29,7 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
 - **Lekkeslaap guest details** — reference number, email, cell and supplier link on booking cards
+- **Booking history** — past stays stay on the dashboard after the platforms drop them, with a Past view and a timeline you can page back ([details](#booking-history))
 - **Summary endpoint** — stays, open nights, gaps and turnovers as JSON for scripts and AI agents ([details](#summary-endpoint))
 - **Demo mode** — realistic sample data, works without any credentials
 - **Self-hosted** — runs on a Raspberry Pi, no cloud subscription required
@@ -148,6 +149,22 @@ Booking.com can't be checked: its calendar doesn't list dates it closed through 
 
 If `bookings.json` can't be read after an edit — a missing comma, a stray bracket, or anything that isn't a list of bookings — StayView pauses direct bookings rather than risk overwriting the file. The dashboard shows a warning, guests are asked to try again later, and the file is left exactly as it is. Fix the mistake (a JSON validator will point to it) and click **Refresh**.
 
+## Booking History
+
+Platforms drop a stay from their calendar soon after it ends. StayView keeps every stay, direct booking and blocked period it sees in `bookings-history.json`, so past stays remain on the dashboard: in the **Past** view of the bookings list, on the timeline (use the arrows to go back) and in the calendar.
+
+- **It starts the day you install this version.** Stays that had already left the platforms' calendars aren't included.
+- **Keep StayView running.** It only knows what it sees when it reads the calendars, every two hours by default. With `POLL_INTERVAL_MINUTES=0` the history is only updated when you click **Refresh**.
+- **Completed or cancelled?** A stay that leaves the calendar before its check-out date is listed as cancelled; one that leaves on or after that date is completed. If a stay is cancelled and its check-out passes while StayView is switched off, it is recorded as completed.
+- **A platform being down changes nothing.** Only a calendar that was read successfully can mark a stay as cancelled, and a stay that comes back is no longer cancelled.
+- **Booking.com closures look like stays**, because its calendar labels both the same way. They are kept as stays.
+- **No guest names or contact details** are kept in the history. Past platform stays are shown as "Airbnb Guest" and so on.
+- **Back the file up.** It can't be rebuilt. On hosts that wipe their disk on each deploy, such as Render's free plan, it starts again every time.
+
+If the file can't be read, for example after a hand edit, StayView stops recording, shows a warning on the dashboard, and leaves the file as it is until you fix it.
+
+`GET /api/history` returns the same records as JSON: `propertyId`, `source`, `checkin`, `checkout`, `nights`, `isBlocked`, `firstSeen`, `lastSeen` and `status` (`booked`, `completed` or `cancelled`).
+
 ## Summary Endpoint
 
 `GET /api/summary` gives scripts and AI agents the worked-out answers as JSON, so they don't have to read the raw calendars:
@@ -209,7 +226,7 @@ Both dates are included. `from` defaults to today and `to` to 90 days after `fro
 
 **Booking.com closures look like stays.** Its calendar labels everything "CLOSED - Not available", so StayView can't tell dates you closed by hand from a reservation and lists both under `stays`. Check the extranet before counting on one.
 
-The endpoint only reads what StayView has already cached, and never contacts the platforms itself. After a restart, polling begins when the dashboard is first opened, so check `stale` before relying on an answer. Guest names, contact details, booking references and iCal URLs are never included.
+The endpoint only reads what StayView has already cached, and never contacts the platforms itself. StayView refreshes them every two hours by default (`POLL_INTERVAL_MINUTES`); check `stale` before relying on an answer. Guest names, contact details, booking references and iCal URLs are never included.
 
 ## Where to find your iCal URLs
 
@@ -344,6 +361,7 @@ These files are created automatically and are listed in `.gitignore`:
 | `config.txt` | Same as `.env` but for executable users |
 | `bookings.json` | Direct bookings made through `/book` or manually added |
 | `ical-cache.json` | Cached iCal data — serves stale data during platform outages |
+| `bookings-history.json` | Every stay and blocked period seen so far. Back it up: it can't be rebuilt from the platforms |
 | `known-uids.json` | Booking UIDs already seen per source — used to detect new bookings |
 
 ## Stack
