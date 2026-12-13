@@ -29,7 +29,7 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
 - **Lekkeslaap guest details** — reference number, email, cell and supplier link on booking cards
-- **Booking history** — past stays stay on the dashboard after the platforms drop them, with a Past view and a timeline you can page back ([details](#booking-history))
+- **Booking history** — past stays stay on the dashboard after the platforms drop them, on a History page that shows each month at a glance ([details](#booking-history))
 - **Summary endpoint** — stays, open nights, gaps and turnovers as JSON for scripts and AI agents ([details](#summary-endpoint))
 - **Demo mode** — realistic sample data, works without any credentials
 - **Self-hosted** — runs on a Raspberry Pi, no cloud subscription required
@@ -151,7 +151,9 @@ If `bookings.json` can't be read after an edit — a missing comma, a stray brac
 
 ## Booking History
 
-Platforms drop a stay from their calendar soon after it ends. StayView keeps every stay, direct booking and blocked period it sees in `bookings-history.json`, so past stays remain on the dashboard: in the **Past** view of the bookings list, on the timeline (use the arrows to go back) and in the calendar.
+Platforms drop a stay from their calendar soon after it ends. StayView keeps every stay, direct booking and blocked period it sees in `bookings-history.json`, and shows them on the dashboard's **History** page: one block per month, with a strip of booked nights and a list of stays. Cancelled stays are listed separately at the bottom and don't count towards any figure.
+
+A month only shows how full it was once it is over and StayView recorded all of it. Until then it shows the nights counted so far. Past stays also stay in the month calendar on the Today page.
 
 - **It starts the day you install this version.** Stays that had already left the platforms' calendars aren't included.
 - **Keep StayView running.** It only knows what it sees when it reads the calendars, every two hours by default. With `POLL_INTERVAL_MINUTES=0` the history is only updated when you click **Refresh**.

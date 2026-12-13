@@ -23,6 +23,11 @@
     <span class="logo-name">StayView</span>
   </a>
 
+  <nav class="page-nav" aria-label="Pages">
+    <a href="#today" aria-current="page">Today</a>
+    <a href="#history">History</a>
+  </nav>
+
   <div id="property-switcher" class="property-switcher" style="display:none" aria-label="Property"></div>
 
   <div class="header-right">
@@ -43,6 +48,7 @@
 </header>
 
 <main>
+  <div id="page-today">
   <!-- Today -->
   <section class="hero">
     <div class="hero-main">
@@ -93,11 +99,6 @@
       <div class="section-head">
         <h2 class="section-title">Timeline</h2>
         <span class="section-meta" id="tl-range"></span>
-        <div class="cal-nav tl-nav">
-          <button id="tl-back" onclick="moveTimeline(-1)" aria-label="Earlier dates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
-          <button onclick="moveTimeline(1)" aria-label="Later dates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
-          <button id="tl-today" class="tl-today" onclick="moveTimeline(0)" hidden>Today</button>
-        </div>
       </div>
       <div class="legend">
         <div class="legend-item src-airbnb" data-platform="airbnb"><i class="legend-dot"></i>Airbnb</div>
@@ -124,7 +125,6 @@
           </div>
           <div class="view-group" role="group" aria-label="Show">
             <button class="view-btn active" data-view="upcoming" onclick="setView('upcoming',this)">Upcoming</button>
-            <button class="view-btn"        data-view="past"     onclick="setView('past',this)">Past</button>
             <button class="view-btn"        data-view="all"      onclick="setView('all',this)">All</button>
           </div>
         </div>
@@ -154,6 +154,20 @@
       </div>
     </aside>
   </div>
+  </div>
+
+  <!-- History -->
+  <div id="page-history" hidden>
+    <header class="hs-top">
+      <div>
+        <h1 class="hs-title" id="hs-title">Past stays</h1>
+        <p class="hs-note" id="hs-note"></p>
+      </div>
+      <div class="view-group" id="hs-years" role="group" aria-label="Year" hidden></div>
+    </header>
+    <div class="hs-figures" id="hs-figures"></div>
+    <div id="hs-months"></div>
+  </div>
 </main>
 
 <div class="tip" id="tip" role="tooltip" hidden></div>
@@ -171,6 +185,7 @@
 </div>
 
 <script src="/js/shared.js"></script>
+<script src="/js/history-page.js"></script>
 <script src="/js/dashboard.js"></script>
 </body>
 </html>

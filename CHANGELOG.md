@@ -8,7 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
-- **Booking history** — every stay and blocked period is kept in `bookings-history.json`, so past stays remain on the dashboard after the platforms drop them. The bookings list has a **Past** view, grouped by month with cancelled stays listed separately, and the timeline can be paged back and forward. `GET /api/history` returns the records as JSON. No guest details are stored — closes #86
+- **Booking history** — every stay and blocked period is kept in `bookings-history.json`, so past stays remain on the dashboard after the platforms drop them. A new **History** page shows each month with a strip of booked nights, how full it was and its stays, with cancelled stays listed separately. `GET /api/history` returns the records as JSON. No guest details are stored — closes #86
 - **Summary endpoint** — `GET /api/summary` returns stays, blocked dates, open nights, gaps between stays and turnovers as JSON for any range up to a year, for scripts and AI agents. It answers from the cached calendars, says how fresh each one is, and leaves out guest details, booking references and iCal URLs — closes #88
 - **Tests** — `npm test` runs the checks for the summary with Node's built-in test runner, so there is nothing to install
 - **Platform block check for direct bookings** — the dashboard warns when an upcoming direct booking's nights aren't blocked on Airbnb or Lekkeslaap yet, and flags in red any night where a platform has its own booking (a likely double booking). Bookings blocked everywhere StayView can check get a green badge. Booking.com isn't checked, because its calendar leaves out dates closed through a sync — #77

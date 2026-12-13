@@ -2,9 +2,10 @@
 // Dashboard logic for index.html.
 // Depends on: js/shared.js (loaded first via <script> tag)
 
-let allBookings   = [];   // everything on the timeline, calendar and stats
-let cancelledStays = [];  // from the history; only listed in the Past view
-let historySince  = null; // Date the history starts, or null
+let allBookings   = [];
+let cancelledStays = [];   // from the history; only listed on the History page
+let historySince  = null;  // local midnight of the day the history starts, or null
+let historyError  = '';    // why the history could not be loaded
 let currentFilter = 'all';
 let currentView   = 'upcoming';
 let calYear  = new Date().getFullYear();
@@ -168,13 +169,13 @@ async function loadAll(force = false) {
     } catch(e) { console.warn('Could not load direct bookings:', e); }
 
     // Stays the platforms have dropped from their feeds (#86)
-    cancelledStays = [];
-    historySince = null;
+    resetHistory();
     try {
       const histRes  = await fetch('/api/history');
       const histData = await histRes.json();
       if (!histRes.ok) {
-        warnings.push(`<strong>Booking history</strong>: ${escHtml(histData.error || 'could not be loaded')}`);
+        historyError = histData.error || 'The booking history could not be loaded.';
+        warnings.push(`<strong>Booking history</strong>: ${escHtml(historyError)}`);
       } else {
         addHistory(histData);
       }
@@ -210,10 +211,16 @@ async function loadAll(force = false) {
   btn.classList.remove('is-loading');
 }
 
+function resetHistory() {
+  cancelledStays = [];
+  historySince = null;
+  historyError = '';
+}
+
 // Add past stays and blocks that are no longer in any feed. Anything still
 // in a feed is already loaded, with more detail than the history keeps.
 function addHistory({ since, bookings }) {
-  historySince = since ? new Date(since) : null;
+  historySince = since ? parseYmd(localYmd(new Date(since))) : null;
   const sameStay = (propertyId, source, start, end) => `${propertyId}:${source}:${start}:${end}`;
   const loaded = new Set(allBookings.map(b => sameStay(b.propertyId, b.source, localYmd(b.start), localYmd(b.end))));
   for (const r of bookings) {
@@ -224,7 +231,7 @@ function addHistory({ since, bookings }) {
       start: parseYmd(r.checkin), end: parseYmd(r.checkout), nights: r.nights,
       isBlocked: r.isBlocked, details: null, propertyId: r.propertyId, fromHistory: true,
     };
-    if (r.status === 'cancelled') cancelledStays.push({ ...entry, cancelled: true });
+    if (r.status === 'cancelled') cancelledStays.push(entry);
     else if (!loaded.has(sameStay(r.propertyId, r.source, r.checkin, r.checkout))) allBookings.push(entry);
   }
 }
@@ -404,6 +411,7 @@ function renderAll() {
   renderTimeline();
   renderBookings();
   renderCalendar();
+  renderHistory();
 }
 
 // ── Filters & view ────────────────────────────────────────────
@@ -435,13 +443,6 @@ function setView(v) {
 
 const TL_BEFORE = 2;   // days shown before today
 const TL_DAYS   = 40;  // total days in the window
-const TL_STEP   = 28;  // days moved by the arrows
-let tlOffset    = 0;   // days the window is moved from today; negative is back
-
-function moveTimeline(dir) {
-  tlOffset = dir === 0 ? 0 : tlOffset + dir * TL_STEP;
-  renderTimeline();
-}
 
 function tipFor(b) {
   const src = b.isBlocked ? 'blocked' : b.source;
@@ -454,22 +455,19 @@ function tipFor(b) {
 function renderTimeline() {
   const el    = document.getElementById('timeline');
   const now   = today();
-  const first = addDays(now, tlOffset - TL_BEFORE);
+  const first = addDays(now, -TL_BEFORE);
   const idx   = d => nightsBetween(first, d);
   const keyOf = new Map(allBookings.map((b, i) => [b, i]));
 
   document.getElementById('tl-range').textContent =
     `${fmtShort(first)} – ${fmtShort(addDays(first, TL_DAYS - 1))}`;
-  document.getElementById('tl-today').hidden = tlOffset === 0;
-  // Stop at the first stay: there is nothing further back
-  document.getElementById('tl-back').disabled = !visibleBookings().some(b => b.start < first);
 
   // Header: month spans and day cells
   let months = '', days = '', cols = '';
   let spanStart = 0;
   for (let i = 0; i < TL_DAYS; i++) {
     const d   = addDays(first, i);
-    const cls = (d.getDay() === 0 || d.getDay() === 6 ? ' we' : '') + (d.getTime() === now.getTime() ? ' today' : '');
+    const cls = (d.getDay() === 0 || d.getDay() === 6 ? ' we' : '') + (i === TL_BEFORE ? ' today' : '');
     days += `<div class="tl-day${cls}"><span class="dow">${DOW_SHORT[d.getDay()][0]}</span><span class="num">${d.getDate()}</span></div>`;
     cols += `<div class="tl-col${cls}"></div>`;
     const next = addDays(d, 1);
@@ -581,7 +579,6 @@ function statusLabel(b, status) {
   if (status === 'checking-in')  return 'Arrives today';
   if (status === 'checking-out') return 'Leaves today';
   if (status === 'past')         return 'Past';
-  if (status === 'cancelled')    return 'Cancelled';
   if (status === 'active') {
     const left = nightsBetween(now, b.end);
     return `In house · ${plural(left, 'night')} left`;
@@ -592,40 +589,34 @@ function statusLabel(b, status) {
 
 function renderBookings() {
   const now = today();
-  const cancelled = currentView === 'past'
-    ? cancelledStays.filter(b => currentProperty === 'all' || b.propertyId === currentProperty)
-    : [];
-  const filtered = [...visibleBookings(), ...cancelled].filter(b => {
+  const filtered = visibleBookings().filter(b => {
     if (currentFilter !== 'all' && b.source !== currentFilter) return false;
     if (currentView === 'upcoming') {
       // Hide blocked dates in upcoming view — they clutter the guest list
       if (b.isBlocked) return false;
       return b.end >= now;
     }
-    if (currentView === 'past') return !b.isBlocked && (b.cancelled || b.end < now);
+    // Stays only the history still has are on the History page, unless the
+    // guest leaves today
+    if (b.fromHistory && b.end < now) return false;
     return true;
   });
 
   const area = document.getElementById('bookings-area');
   if (!filtered.length) {
-    area.innerHTML = `<div class="empty"><b>Nothing here</b>No bookings match the selected filters.${historyNote()}</div>`;
+    area.innerHTML = `<div class="empty"><b>Nothing here</b>No bookings match the selected filters.</div>`;
     return;
   }
 
   // Upcoming view: today's departures, then arrivals, then guests in house,
   // then future stays. All view: chronological, blocked dates at the bottom
-  // so they don't interrupt the guest list. Past view: latest first, by
-  // month of check-in, with cancelled stays at the bottom.
-  const sorted = currentView === 'past'
-    ? [...filtered].sort((a, b) => !!a.cancelled - !!b.cancelled || b.start - a.start)
-    : currentView === 'upcoming'
+  // so they don't interrupt the guest list.
+  const sorted = currentView === 'upcoming'
     ? [...filtered].sort((a, b) => STATUS_ORDER[getStatus(a)] - STATUS_ORDER[getStatus(b)] || a.start - b.start)
     : [...filtered.filter(b => !b.isBlocked), ...filtered.filter(b => b.isBlocked)];
 
-  const pastHeading = b => b.cancelled ? 'Cancelled' : `${MONTHS[b.start.getMonth()]} ${b.start.getFullYear()}`;
-  const counts = {}, pastCounts = {};
+  const counts = {};
   sorted.forEach(b => { const s = getStatus(b); counts[s] = (counts[s] || 0) + 1; });
-  sorted.forEach(b => { const h = pastHeading(b); pastCounts[h] = (pastCounts[h] || 0) + 1; });
   const blockedCount = sorted.filter(b => b.isBlocked).length;
   const keyOf = new Map(allBookings.map((b, i) => [b, i]));
   const sectionLabel = (text, count) =>
@@ -633,12 +624,11 @@ function renderBookings() {
 
   let html = '<div class="bookings-list">';
   let lastStatus = null;
-  let lastPastHeading = null;
   let blockedSectionShown = false;
   let i = 0;
 
   for (const b of sorted) {
-    const status   = b.cancelled ? 'cancelled' : getStatus(b);
+    const status   = getStatus(b);
     const isDirect = b.source === 'direct';
     const name     = b.summary || (b.isBlocked ? 'Unavailable' : 'Guest');
 
@@ -651,10 +641,6 @@ function renderBookings() {
     if (!b.isBlocked && currentView === 'upcoming' && status !== lastStatus) {
       if (STATUS_HEADING[status]) html += sectionLabel(STATUS_HEADING[status], counts[status]);
       lastStatus = status;
-    }
-    if (currentView === 'past' && pastHeading(b) !== lastPastHeading) {
-      lastPastHeading = pastHeading(b);
-      html += sectionLabel(lastPastHeading, pastCounts[lastPastHeading]);
     }
     // Show turnaround banners based on booking status and turnaround map
     if (!b.isBlocked) {
@@ -699,7 +685,7 @@ function renderBookings() {
       </div>` : '';
 
     html += `
-      <article class="booking-card src-${escHtml(srcKey)}${status === 'past' || status === 'cancelled' ? ' is-past' : ''}"${keyOf.has(b) ? ` data-k="${keyOf.get(b)}"` : ''} style="--i:${Math.min(i++, 14)}">
+      <article class="booking-card src-${escHtml(srcKey)}${status === 'past' ? ' is-past' : ''}" data-k="${keyOf.get(b)}" style="--i:${Math.min(i++, 14)}">
         <div class="bk-date" aria-hidden="true">
           <span class="bk-day">${b.start.getDate()}</span>
           <span class="bk-mon">${MONTHS[b.start.getMonth()].slice(0, 3)}</span>
@@ -724,14 +710,8 @@ function renderBookings() {
         </div>
       </article>`;
   }
-  html += historyNote() + '</div>';
+  html += '</div>';
   area.innerHTML = html;
-}
-
-// Past view only: how far back the list can go
-function historyNote() {
-  if (currentView !== 'past' || !historySince) return '';
-  return `<p class="history-note">StayView has kept past stays since ${fmtFull(historySince)}. Earlier ones are only listed if a platform still had them then.</p>`;
 }
 
 // ── Calendar ──────────────────────────────────────────────────
@@ -823,7 +803,10 @@ document.addEventListener('scroll', hideTip, true);
 
 document.getElementById('timeline').addEventListener('click', e => {
   const bar = e.target.closest('.tl-bar');
-  if (bar) focusBooking(bar.dataset.k);
+  if (!bar) return;
+  const b = allBookings[bar.dataset.k];
+  if (b && b.fromHistory && b.end < today()) location.hash = '#history';
+  else focusBooking(bar.dataset.k);
 });
 
 // Hovering a card spotlights its bar on the timeline
@@ -930,10 +913,24 @@ function makeDemoBookings() {
     reference: ref, name, email, cell,
     viewUrl: `https://www.lekkeslaap.co.za/suppliers/bookings/quotation/${ref}`,
   });
+  // Past stays for the History page, recorded for the last 100 days
+  historySince = d(-100);
+  const past = (...args) => ({ ...b(...args), fromHistory: true });
+  cancelledStays = [past('booking', 'Booking.com Guest', -30, 3, false, null, 1)];
   return [
+    past('airbnb',     'Airbnb Guest',      -95, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -84, 2, false, null, 1),
+    past('booking',    'Booking.com Guest', -71, 7, false, null, 1),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -58, 3, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -44, 5, false, null, 1),
+    past('direct',     'Direct Guest',      -24, 2, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -12, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -88, 5, false, null, 2),
+    past('airbnb',     'Airbnb Guest',      -62, 3, false, null, 2),
+    past('airbnb',     null,                -50, 4, true,  null, 2),
+    past('booking',    'Booking.com Guest', -33, 6, false, null, 2),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -10, 2, false, null, 2),
     // Property 1 — Scottburgh Beach House
-    b('booking',    'Booking.com Guest', -33, 4, false, null, 1), // past stays, for the Past view
-    b('airbnb',     'Airbnb Guest',      -13, 5, false, null, 1),
     b('lekkeslaap', 'Mia Pretorius',     -3, 3, false, ls('LS-DEMO05', 'Mia Pretorius',    'mia@example.co.za',    '+27845556666'), 1), // checks out today → same-day swap turnaround
     b('airbnb',     'Airbnb Guest',       0, 5, false, null, 1),                                                                          // checks in today → same-day swap
     b('lekkeslaap', 'Pieter van Wyk',     5, 3, false, ls('LS-DEMO01', 'Pieter van Wyk',   'pieter@example.co.za', '+27821234567'), 1),   // checks out day 8 → checkout only
@@ -971,9 +968,7 @@ function setMode(mode) {
     }
     stopPolling();
     currentProperty = 'all';
-    cancelledStays = [];
-    historySince = null;
-    tlOffset = 0;
+    resetHistory();
     turnaroundDays = new Map();
     allBookings = makeDemoBookings();
     refreshTurnarounds();
@@ -1042,6 +1037,7 @@ function stopPolling() {
 
 // ── Init ──────────────────────────────────────────────────────
 
+showPage();
 renderHeroDate();
 renderTimeline();
 renderCalendar();
