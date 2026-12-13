@@ -86,6 +86,35 @@ function datesInRange(start, end) {
   return dates;
 }
 
+// Every night taken by any of the entries, stays and blocks alike, as a
+// Set of YYYY-MM-DD strings.
+function takenNights(entries) {
+  const nights = new Set();
+  for (const b of entries) datesInRange(b.start, b.end).forEach(d => nights.add(d));
+  return nights;
+}
+
+// Runs of open nights with a stay directly on both sides. `taken` is the
+// Set of every taken night, so a blocked night ends a run, and open nights
+// next to a block are not a gap between stays.
+// Returns [{ from, to }] in date order: from is the first open night, to is
+// the next check-in.
+function findGaps(stays, taken) {
+  const stayNights = takenNights(stays);
+  const lastNight = [...stayNights].sort().pop();
+  const gaps = [];
+  for (const from of [...new Set(stays.map(b => localYmd(b.end)))].sort()) {
+    const d = parseYmd(from);
+    let to = from;
+    while (to <= lastNight && !taken.has(to)) {
+      d.setDate(d.getDate() + 1);
+      to = localYmd(d);
+    }
+    if (to !== from && stayNights.has(to)) gaps.push({ from, to });
+  }
+  return gaps;
+}
+
 function getStatus(b) {
   const now = today();
   if (b.start > now)  return 'upcoming';
@@ -350,5 +379,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
 }

@@ -2,8 +2,9 @@ const http = require("http");
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
+const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
 const { KnownUidStore } = require("./booking-diff.js");
+const { parseSummaryRange, summariseProperty } = require("./summary.js");
 
 // ── Config loading ───────────────────────────────────────────
 // Two config formats are supported intentionally:
@@ -92,6 +93,14 @@ function turnaroundGapDays(key) {
     console.warn(`[config] ${key}=${raw} is not a whole number from 0 to ${MAX_TURNAROUND_GAP_DAYS}; using ${DEFAULT_TURNAROUND_GAP_DAYS}`);
   }
   return DEFAULT_TURNAROUND_GAP_DAYS;
+}
+
+// How often the server re-reads the feeds. 0 = disabled.
+const DEFAULT_POLL_MINUTES = 120;
+function getPollIntervalMs() {
+  const raw = process.env.POLL_INTERVAL_MINUTES;
+  const minutes = raw !== undefined ? parseInt(raw) : DEFAULT_POLL_MINUTES;
+  return minutes > 0 ? minutes * 60 * 1000 : 0;
 }
 
 // Returns array of property objects from config.
@@ -546,9 +555,7 @@ async function getPlatformTakenNights({ reuseIfNewerThanMs, fallbackMaxAgeMs }) 
       }
     }
     if (text === null) { unreadable.push(name); return; }
-    for (const b of parseIcal(text, name, property.id)) {
-      datesInRange(b.start, b.end).forEach(d => nights.add(d));
-    }
+    takenNights(parseIcal(text, name, property.id)).forEach(d => nights.add(d));
   }));
   return { nights, unreadable };
 }
@@ -558,6 +565,32 @@ async function getPlatformTakenNights({ reuseIfNewerThanMs, fallbackMaxAgeMs }) 
 function addDirectBookingNights(takenNights) {
   loadBookings().forEach(b => datesInRange(b.checkin, b.checkout).forEach(d => takenNights.add(d)));
   return takenNights;
+}
+
+// ── Summary for scripts and AI agents ────────────────────────
+// Answers from the feed cache only, so a request never makes StayView
+// contact the platforms. A feed not refreshed for two polls is stale.
+const SUMMARY_STALE_AFTER_POLLS = 2;
+
+function buildSummary({ from, to }) {
+  const properties = getProperties();
+  let direct = null;
+  try {
+    direct = loadBookings();
+  } catch(e) {
+    if (!(e instanceof BookingsFileError)) throw e;
+  }
+  const staleAfterMs = (getPollIntervalMs() || DEFAULT_POLL_MINUTES * 60 * 1000) * SUMMARY_STALE_AFTER_POLLS;
+  const summaries = properties.map((property, i) => summariseProperty({
+    property, from, to, staleAfterMs,
+    feeds: Object.entries(property.sources).filter(([, url]) => url).map(([platform]) => {
+      const cached = serverSourceCache[`${property.id}:${platform}`];
+      return { platform, text: cached ? cached.result.data : null, fetchedAt: cached ? cached.fetchedAt : null };
+    }),
+    // /book sells the first property, so bookings without a propertyId are its
+    directBookings: direct && direct.filter(b => (b.propertyId ? b.propertyId === property.id : i === 0)),
+  }));
+  return { from, to, complete: summaries.every(p => p.complete), properties: summaries };
 }
 
 function sendJson(res, status, payload) {
@@ -579,10 +612,7 @@ async function handleRequest(req, res) {
     loadConfig();
     const sources = getSources();
     const hasLiveData = getProperties().length > 0;
-    // Parse poll interval from config — default 2 hours, 0 = disabled
-    const rawInterval = process.env.POLL_INTERVAL_MINUTES;
-    const pollMinutes = rawInterval !== undefined ? parseInt(rawInterval) : 120;
-    const pollIntervalMs = pollMinutes > 0 ? pollMinutes * 60 * 1000 : 0;
+    const pollIntervalMs = getPollIntervalMs();
     const properties = getProperties().map(p => ({
       id: p.id, name: p.name, location: p.location, turnaroundGapDays: p.turnaroundGapDays,
       platforms: Object.keys(p.sources).filter(k => p.sources[k]),
@@ -727,6 +757,16 @@ async function handleRequest(req, res) {
       directReadable = false;
     }
     sendJson(res, 200, { blocked: [...nights], complete: unreadable.length === 0 && directReadable });
+    return;
+  }
+
+  // ── API: stays, open nights, gaps and turnovers ───────────────
+  if (pathname === "/api/summary") {
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Only GET is supported" }); return; }
+    const params = new URL(req.url, "http://localhost").searchParams;
+    const range = parseSummaryRange(params.get("from"), params.get("to"));
+    if (range.error) { sendJson(res, 400, { error: range.error }); return; }
+    sendJson(res, 200, buildSummary(range));
     return;
   }
 
