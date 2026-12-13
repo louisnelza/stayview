@@ -29,6 +29,7 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
 - **Lekkeslaap guest details** — reference number, email, cell and supplier link on booking cards
+- **Summary endpoint** — stays, open nights, gaps and turnovers as JSON for scripts and AI agents ([details](#summary-endpoint))
 - **Demo mode** — realistic sample data, works without any credentials
 - **Self-hosted** — runs on a Raspberry Pi, no cloud subscription required
 
@@ -146,6 +147,69 @@ The dashboard checks this for you. For every upcoming direct booking it compares
 Booking.com can't be checked: its calendar doesn't list dates it closed through a sync with another platform, and it labels everything it does list as "CLOSED - Not available". The check updates whenever StayView reads the calendars again — click **Refresh** after blocking. See [#77](https://github.com/louisnelza/stayview/issues/77) for options to make blocking automatic.
 
 If `bookings.json` can't be read after an edit — a missing comma, a stray bracket, or anything that isn't a list of bookings — StayView pauses direct bookings rather than risk overwriting the file. The dashboard shows a warning, guests are asked to try again later, and the file is left exactly as it is. Fix the mistake (a JSON validator will point to it) and click **Refresh**.
+
+## Summary Endpoint
+
+`GET /api/summary` gives scripts and AI agents the worked-out answers as JSON, so they don't have to read the raw calendars:
+
+```bash
+curl "http://your-server:3456/api/summary?from=2026-12-01&to=2026-12-14"
+```
+
+Both dates are included. `from` defaults to today and `to` to 90 days after `from`; the longest range is 366 days. Invalid dates get a 400 with an `error` message.
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-14",
+  "complete": true,
+  "properties": [
+    {
+      "id": 1,
+      "name": "Beach Cottage",
+      "complete": true,
+      "feeds": [
+        { "platform": "airbnb", "readable": true, "lastFetchedAt": "2026-12-01T06:00:00.000Z", "stale": false },
+        { "platform": "booking", "readable": true, "lastFetchedAt": "2026-12-01T06:00:00.000Z", "stale": false }
+      ],
+      "directBookingsReadable": true,
+      "stays": [
+        { "source": "airbnb", "checkin": "2026-12-01", "checkout": "2026-12-04", "nights": 3 },
+        { "source": "booking", "checkin": "2026-12-04", "checkout": "2026-12-07", "nights": 3 },
+        { "source": "direct", "checkin": "2026-12-08", "checkout": "2026-12-11", "nights": 3 }
+      ],
+      "blocks": [
+        { "checkin": "2026-12-12", "checkout": "2026-12-14", "nights": 2 }
+      ],
+      "openNights": ["2026-12-07", "2026-12-11", "2026-12-14"],
+      "gaps": [
+        { "checkin": "2026-12-07", "checkout": "2026-12-08", "nights": 1 }
+      ],
+      "turnovers": [
+        { "date": "2026-12-04", "sameDaySwap": true },
+        { "date": "2026-12-07", "sameDaySwap": false },
+        { "date": "2026-12-11", "sameDaySwap": false }
+      ],
+      "overlappingNights": []
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `complete` | `false` if a platform has never been read or `bookings.json` can't be read. Some taken nights may then be missing, so don't trust `openNights` |
+| `feeds` | When each calendar was last read. `stale` is `true` once it is older than two polling intervals; the last good copy is still used |
+| `stays` | Every stay with a night in the range, with its full dates even if it runs past the range |
+| `blocks` | Nights blocked on a platform that no stay accounts for. If your platforms import each other's calendars, a stay on one is a block on the others; it is listed once, as a stay |
+| `openNights` | Nights from today on that nothing takes, the same nights the booking page offers. Past nights are never listed, because platforms drop past stays from their calendars |
+| `gaps` | Open nights from today on with a stay directly on both sides |
+| `turnovers` | Checkout days. `sameDaySwap` means the next guest arrives that day |
+| `overlappingNights` | Nights claimed by more than one stay: a possible double booking |
+
+**Booking.com closures look like stays.** Its calendar labels everything "CLOSED - Not available", so StayView can't tell dates you closed by hand from a reservation and lists both under `stays`. Check the extranet before counting on one.
+
+The endpoint only reads what StayView has already cached, and never contacts the platforms itself. After a restart, polling begins when the dashboard is first opened, so check `stale` before relying on an answer. Guest names, contact details, booking references and iCal URLs are never included.
 
 ## Where to find your iCal URLs
 
