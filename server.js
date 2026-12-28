@@ -948,7 +948,7 @@ async function handleRequest(req, res) {
 // rejection, which stops the Node process.
 const server = http.createServer((req, res) => {
   handleRequest(req, res).catch(err => {
-    console.error(`[error] ${req.method} ${req.url} failed:`, err);
+    console.error("[error] %s %s failed:", req.method, req.url, err);
     if (!res.headersSent) {
       sendJson(res, 500, { error: "Something went wrong. Please try again." });
     } else {
