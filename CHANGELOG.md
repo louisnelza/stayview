@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [1.5.0] — 2026-12-28
 
 ### Added
 - **Booking history** — every stay and blocked period is kept in `bookings-history.json`, so past stays remain on the dashboard after the platforms drop them. A new **History** page shows each month with a strip of booked nights, how full it was and its stays, with cancelled stays listed separately. `GET /api/history` returns the records as JSON. No guest details are stored — closes #86
