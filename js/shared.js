@@ -86,6 +86,71 @@ function datesInRange(start, end) {
   return dates;
 }
 
+// Every night taken by any of the entries, stays and blocks alike, as a
+// Set of YYYY-MM-DD strings.
+function takenNights(entries) {
+  const nights = new Set();
+  for (const b of entries) datesInRange(b.start, b.end).forEach(d => nights.add(d));
+  return nights;
+}
+
+// Finished stays by month for the History page, latest month first.
+// since: Date the history starts, or null. now: local midnight today.
+// Nights count in the month they fall in; a stay is listed in the month of
+// its check-in. Returns [{ year, month, days, nights, state, stays, strips }]:
+//   state  — 'current', 'complete' (over, and recorded from start to end)
+//            or 'partial' (began before the history did)
+//   strips — per property, [{ propertyId, nights: [{ date, entry }] }]
+// Partial months with nothing on record are left out; complete ones with no
+// stays are kept, because an empty month is worth seeing.
+function historyMonths(entries, propertyIds, since, now) {
+  const over  = entries.filter(b => b.nights > 0 && b.end <= now);
+  const stays = over.filter(b => !b.isBlocked);
+  const onNight = new Map();   // "propertyId:date" -> entry; stays win over blocks
+  for (const b of [...over.filter(b => b.isBlocked), ...stays]) {
+    datesInRange(b.start, b.end).forEach(d => onNight.set(`${b.propertyId}:${d}`, b));
+  }
+  const first = new Date(Math.min(now, since || now, ...stays.map(b => b.start)));
+  const sinceDay = since && localYmd(since);
+
+  const months = [];
+  for (let m = new Date(now.getFullYear(), now.getMonth(), 1); m >= new Date(first.getFullYear(), first.getMonth(), 1); m = new Date(m.getFullYear(), m.getMonth() - 1, 1)) {
+    const year = m.getFullYear(), month = m.getMonth();
+    const next = new Date(year, month + 1, 1);
+    const state = next > now ? 'current' : sinceDay && localYmd(m) >= sinceDay ? 'complete' : 'partial';
+    const strips = propertyIds.map(propertyId => ({
+      propertyId,
+      nights: datesInRange(m, next).map(d => ({ date: parseYmd(d), entry: onNight.get(`${propertyId}:${d}`) || null })),
+    }));
+    const nights = strips.reduce((n, s) => n + s.nights.filter(x => x.entry && !x.entry.isBlocked).length, 0);
+    const arrived = stays.filter(b => b.start >= m && b.start < next).sort((a, b) => b.start - a.start);
+    if (state === 'partial' && nights === 0) continue;
+    months.push({ year, month, days: strips.length ? strips[0].nights.length : 0, nights, state, stays: arrived, strips });
+  }
+  return months;
+}
+
+// Runs of open nights with a stay directly on both sides. `taken` is the
+// Set of every taken night, so a blocked night ends a run, and open nights
+// next to a block are not a gap between stays.
+// Returns [{ from, to }] in date order: from is the first open night, to is
+// the next check-in.
+function findGaps(stays, taken) {
+  const stayNights = takenNights(stays);
+  const lastNight = [...stayNights].sort().pop();
+  const gaps = [];
+  for (const from of [...new Set(stays.map(b => localYmd(b.end)))].sort()) {
+    const d = parseYmd(from);
+    let to = from;
+    while (to <= lastNight && !taken.has(to)) {
+      d.setDate(d.getDate() + 1);
+      to = localYmd(d);
+    }
+    if (to !== from && stayNights.has(to)) gaps.push({ from, to });
+  }
+  return gaps;
+}
+
 function getStatus(b) {
   const now = today();
   if (b.start > now)  return 'upcoming';
@@ -187,6 +252,39 @@ function countTurnaroundsInMonth(turnarounds, year, monthIndex, propertyId = 'al
     for (const dateStr of days.keys()) if (dateStr.startsWith(prefix)) count++;
   }
   return count;
+}
+
+// ── Month calendar ───────────────────────────────────────────
+// What the calendar shows for one property on the night starting on `date`.
+// Pass that property's entries only. Returns null for an open night, or:
+//   { kind: 'double',  stays }           two or more stays share the night
+//   { kind: 'stay',    entry, leaving }  one stay; `leaving` is the stay that
+//                                        checks out the day this one checks in
+//   { kind: 'blocked', entry }           blocked, with no stay
+// A block on the same night as a stay is ignored: platforms that import each
+// other's calendars block the nights booked elsewhere.
+function calendarNight(entries, date) {
+  const tonight = entries.filter(b => b.start <= date && b.end > date);
+  const stays   = tonight.filter(b => !b.isBlocked);
+  if (stays.length > 1) return { kind: 'double', stays };
+  if (stays.length === 1) {
+    const [entry] = stays;
+    const arrives = localYmd(entry.start) === localYmd(date);
+    const leaving = arrives && entries.find(b => !b.isBlocked && b.start < date && localYmd(b.end) === localYmd(date));
+    return { kind: 'stay', entry, leaving: leaving || null };
+  }
+  return tonight.length ? { kind: 'blocked', entry: tonight[0] } : null;
+}
+
+// Whether the calendar should draw night `b` as a continuation of the night
+// before it, `a` (both from calendarNight), instead of ending one run and
+// starting another. A changeover day counts: its first half still belongs to
+// the guest who is leaving.
+function sameCalendarRun(a, b) {
+  if (!a || !b) return false;
+  if (b.kind === 'stay' && b.leaving) return a.kind === 'stay' && a.entry === b.leaving;
+  if (a.kind !== b.kind) return false;
+  return a.kind !== 'stay' || a.entry === b.entry;
 }
 
 // ── Direct bookings blocked on the platforms? ───────────────
@@ -351,5 +449,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
 }

@@ -23,6 +23,11 @@
     <span class="logo-name">StayView</span>
   </a>
 
+  <nav class="page-nav" aria-label="Pages">
+    <a href="#today" aria-current="page">Today</a>
+    <a href="#history">History</a>
+  </nav>
+
   <div id="property-switcher" class="property-switcher" style="display:none" aria-label="Property"></div>
 
   <div class="header-right">
@@ -43,6 +48,7 @@
 </header>
 
 <main>
+  <div id="page-today">
   <!-- Today -->
   <section class="hero">
     <div class="hero-main">
@@ -143,10 +149,25 @@
         <div class="cal-foot">
           <span><i class="cal-key today"></i>Today</span>
           <span><i class="cal-key turn"></i>Turnaround</span>
-          <span><i class="cal-key multi"></i>Overlap</span>
+          <span><i class="cal-key swap"></i>Changeover</span>
+          <span><i class="cal-key double">!</i>Double booking</span>
         </div>
       </div>
     </aside>
+  </div>
+  </div>
+
+  <!-- History -->
+  <div id="page-history" hidden>
+    <header class="hs-top">
+      <div>
+        <h1 class="hs-title" id="hs-title">Past stays</h1>
+        <p class="hs-note" id="hs-note"></p>
+      </div>
+      <div class="view-group" id="hs-years" role="group" aria-label="Year" hidden></div>
+    </header>
+    <div class="hs-figures" id="hs-figures"></div>
+    <div id="hs-months"></div>
   </div>
 </main>
 
@@ -165,6 +186,7 @@
 </div>
 
 <script src="/js/shared.js"></script>
+<script src="/js/history-page.js"></script>
 <script src="/js/dashboard.js"></script>
 </body>
 </html>
