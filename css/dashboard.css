@@ -447,7 +447,9 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
   content: '!'; position: absolute; top: 2px; right: 5px; font-size: 11px; font-weight: 700; line-height: 1;
 }
 .cal-day.today { color: var(--cream); font-weight: 600; }
+.cal-day.today.double { color: #fff; }
 .cal-day.today::before {
+  z-index: 1; /* above the lanes */
   content: ''; position: absolute; inset: 3px 50%; width: 30px; margin-left: -15px;
   border: 1.5px solid var(--cream); border-radius: 50%;
 }

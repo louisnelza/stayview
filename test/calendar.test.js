@@ -20,7 +20,7 @@ test("two stays on one night are a double booking, even on one platform", () => 
   const clash = entry("booking", "2026-12-26", "2026-12-29");
   assert.deepEqual(night([A, clash], "2026-12-26"), { kind: "double", stays: [A, clash] });
   assert.equal(night([A, clash], "2026-12-25").kind, "stay");
-  assert.equal(night([A, clash], "2026-12-28").kind, "stay");
+  assert.deepEqual(night([A, clash], "2026-12-28"), { kind: "stay", entry: clash, leaving: null });
 });
 
 test("a matching block on another platform is not a double booking", () => {

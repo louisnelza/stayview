@@ -270,7 +270,7 @@ function calendarNight(entries, date) {
   if (stays.length === 1) {
     const [entry] = stays;
     const arrives = localYmd(entry.start) === localYmd(date);
-    const leaving = arrives && entries.find(b => !b.isBlocked && localYmd(b.end) === localYmd(date));
+    const leaving = arrives && entries.find(b => !b.isBlocked && b.start < date && localYmd(b.end) === localYmd(date));
     return { kind: 'stay', entry, leaving: leaving || null };
   }
   return tonight.length ? { kind: 'blocked', entry: tonight[0] } : null;

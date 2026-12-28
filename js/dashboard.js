@@ -726,15 +726,25 @@ function calNightHtml(n) {
     : `<i class="cal-fill ${arriving}"></i>`;
 }
 
+// Tooltip lines for one property's night
 function calNightTip(n, property) {
   const line = (b, note = '') => {
     const src = b.isBlocked ? 'blocked' : b.source;
-    return `<br><span class="tip-src src-${escHtml(src)}">${escHtml((b.isBlocked ? 'Blocked' : (b.summary || 'Guest')) + note)}</span>`;
+    return `<span class="tip-src src-${escHtml(src)}">${escHtml((b.isBlocked ? 'Blocked' : (b.summary || 'Guest')) + note)}</span>`;
   };
-  const head = property ? `<br><span class="tip-prop">${escHtml(property)}</span>` : '';
-  if (n.kind === 'double') return head + '<br><b class="tip-double">Possible double booking</b>' + n.stays.map(b => line(b)).join('');
-  if (n.kind === 'stay' && n.leaving) return head + line(n.leaving, ' leaves') + line(n.entry, ' arrives');
-  return head + line(n.entry);
+  const lines = property ? [`<span class="tip-prop">${escHtml(property)}</span>`] : [];
+  if (n.kind === 'double') {
+    lines.push('<span class="tip-double">Possible double booking</span>', ...n.stays.map(b => line(b)));
+    // Booking.com labels dates closed by hand like bookings, and direct
+    // bookings are the ones the owner closes there by hand
+    const sources = n.stays.map(b => b.source).sort();
+    if (sources.join() === 'booking,direct') lines.push('Or your own closure on Booking.com');
+  } else if (n.leaving) {
+    lines.push(line(n.leaving, ' leaves'), line(n.entry, ' arrives'));
+  } else {
+    lines.push(line(n.entry));
+  }
+  return lines;
 }
 
 function renderCalendar() {
@@ -748,10 +758,13 @@ function renderCalendar() {
   while (grid.children.length > 7) grid.removeChild(grid.lastChild);
 
   const now = today();
-  // One lane per property, so stays at different properties never look like a clash
+  // One lane per property, so stays at different properties never look like a
+  // clash. A property no longer in the settings gets one only in months it has
+  // entries for.
   const calBookings = visibleBookings();
+  const inMonth = calBookings.filter(b => b.start <= lastDay && b.end > firstDay);
   const ids = currentProperty === 'all'
-    ? [...new Set([...properties.map(p => p.id), ...calBookings.map(b => b.propertyId)])]
+    ? [...new Set([...properties.map(p => p.id), ...inMonth.map(b => b.propertyId)])]
     : [currentProperty];
   const lanes = ids.map(id => ({ name: propertyName(id), entries: calBookings.filter(b => b.propertyId === id) }));
 
@@ -779,7 +792,8 @@ function renderCalendar() {
                    + (sameCalendarRun(n, calendarNight(lanes[i].entries, addDays(date, 1))) ? '' : ' cap-r');
         return `<span class="cal-lane${caps}">${calNightHtml(n)}</span>`;
       }).join(''));
-      el.dataset.tip = `<b>${fmtDay(date)}</b>` + nights.map((n, i) => n ? calNightTip(n, lanes.length > 1 && lanes[i].name) : '').join('');
+      el.dataset.tip = `<b>${fmtDay(date)}</b>` 
+        + nights.flatMap((n, i) => n ? calNightTip(n, lanes.length > 1 && lanes[i].name) : []).join('<br>');
     }
     grid.appendChild(el);
   }
@@ -970,8 +984,14 @@ function makeDemoBookings() {
 }
 
 let currentMode = 'live';
+let configuredProperties = [];  // from /config; demo mode swaps in its own
 
 function setMode(mode) {
+  if (mode === 'live' && currentMode === 'demo') {
+    properties = configuredProperties;
+    currentProperty = 'all';
+    buildPropertySwitcher(properties);
+  }
   currentMode = mode;
   document.getElementById('btn-live').classList.toggle('active', mode === 'live');
   document.getElementById('btn-demo').classList.toggle('active', mode === 'demo');
@@ -1063,7 +1083,7 @@ renderCalendar();
 fetch('/config')
   .then(r => r.json())
   .then(cfg => {
-    properties = cfg.properties || [];
+    properties = configuredProperties = cfg.properties || [];
     buildPropertySwitcher(properties);
     // Show only filter buttons and legend items for configured platforms
     applyActivePlatforms(cfg.activePlatforms || []);

@@ -90,7 +90,7 @@ How many days counts as "a few" is the **turnaround gap**, set per property with
 
 On the month calendar, a day when one guest leaves and the next arrives is split diagonally: the departing guest's platform colour on the left, the arriving guest's on the right. With several properties on show, each has its own row inside the day, in the same order as the property switcher.
 
-A night in solid red with a **!** is a possible double booking: two or more stays on the same night at the same property. Blocked dates don't count, because platforms that import each other's calendars block the nights booked elsewhere. Booking.com can label a date you closed by hand the same way as a booking, so check there first if a warning is unexpected.
+A night in solid red with a **!** is a possible double booking: two or more stays on the same night at the same property. Blocked dates don't count, because platforms that import each other's calendars block the nights booked elsewhere. Booking.com can label a date you closed by hand the same way as a booking, so check there first if a warning is unexpected. A direct booking whose nights you closed on Booking.com is the most likely case; blocking on Airbnb or Lekkeslaap instead avoids it.
 
 The **Turnarounds this month** figure counts all three kinds for the current calendar month, for the property selected in the switcher.
 
