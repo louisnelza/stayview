@@ -19,6 +19,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **"Provisional" badge on Lekkeslaap bookings** — a booking without guest details was badged "Provisional Booking", but Lekkeslaap's feed looks the same for confirmed, fully paid bookings, so confirmed stays were wrongly flagged. Lekkeslaap bookings without a guest name are now headed "Lekkeslaap Booking", whatever their status — closes #80
 
 ### Fixed
+- **Lekkeslaap link not checked** — whatever followed "View at:" in the feed was used as the "View on Lekkeslaap" link. Only `http://` and `https://` links are now accepted — part of #51
 - **Changeovers and double bookings on the month calendar** — a day when one guest leaves and the next arrives is now split diagonally, so back-to-back stays no longer merge into one block, even from the same platform. "Overlap" is replaced by a red "Double booking" warning that appears only when one property has two or more stays on the same night. It used to miss two stays from the same platform, and to flag a stay with a matching block or two properties booked on the same night. With several properties, each has its own row inside the day — closes #94
 - **Demo properties stayed after switching back to Live** — the property switcher and calendar went on using the two sample properties until the page was reloaded
 - **Calendars weren't refreshed after a restart until someone opened the dashboard** — polling now starts with the server
