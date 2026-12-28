@@ -28,7 +28,7 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Platform filters** — only shows filters for platforms you have configured, plus direct bookings
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
-- **Lekkeslaap guest details** — reference number, email, cell and supplier link on booking cards
+- **Lekkeslaap booking link** — opens the booking on Lekkeslaap from its card. Guest name, reference, email and cell are shown only if the calendar includes them; since November 2026 Lekkeslaap has been leaving them out
 - **Booking history** — past stays stay on the dashboard after the platforms drop them, on a History page that shows each month at a glance ([details](#booking-history))
 - **Summary endpoint** — stays, open nights, gaps and turnovers as JSON for scripts and AI agents ([details](#summary-endpoint))
 - **Demo mode** — realistic sample data, works without any credentials
