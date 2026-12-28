@@ -78,7 +78,7 @@ function renderHistory() {
   const multi  = ids.length > 1;
   const months = historyMonths(shown, ids, historySince, today());
   const years  = [...new Set(months.map(m => m.year))];
-  const year   = years.includes(historyYear) ? historyYear : years[0];
+  const year   = years.includes(historyYear) ? historyYear : latestHistoryYear(months);
   const inYear = months.filter(m => m.year === year);
   const stays  = inYear.flatMap(m => m.stays);
   const nights = inYear.reduce((n, m) => n + m.nights, 0);

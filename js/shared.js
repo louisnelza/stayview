@@ -130,6 +130,13 @@ function historyMonths(entries, propertyIds, since, now) {
   return months;
 }
 
+// The year the History page opens on: the latest with any nights or stays, so
+// it doesn't open on an empty page every January. `months` is latest first.
+function latestHistoryYear(months) {
+  const month = months.find(m => m.nights > 0 || m.stays.length > 0) || months[0];
+  return month && month.year;
+}
+
 // Runs of open nights with a stay directly on both sides. `taken` is the
 // Set of every taken night, so a blocked night ends a run, and open nights
 // next to a block are not a gap between stays.
@@ -449,5 +456,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, latestHistoryYear, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
 }
