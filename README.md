@@ -88,6 +88,10 @@ The dashboard marks the days a unit needs attention between guests, with a dot o
 
 How many days counts as "a few" is the **turnaround gap**, set per property with `PROPERTY_1_TURNAROUND_GAP_DAYS`, `PROPERTY_2_TURNAROUND_GAP_DAYS` and so on (`TURNAROUND_GAP_DAYS` in the single-property format). With the default of 3, an arrival up to 3 days after a checkout gets the reminder; a longer gap does not. Use a smaller number for a unit that stays clean when empty, a larger one for a unit that needs airing or a top-up clean after standing empty for a while, or 0 to turn this reminder off. Whole numbers from 0 to 30 are accepted; anything else falls back to 3. The other two reminders always appear. After changing the gap, reload the dashboard page — the Refresh button re-fetches calendars but not settings.
 
+On the month calendar, a day when one guest leaves and the next arrives is split diagonally: the departing guest's platform colour on the left, the arriving guest's on the right. With several properties on show, each has its own row inside the day, in the same order as the property switcher.
+
+A night in solid red with a **!** is a possible double booking: two or more stays on the same night at the same property. Blocked dates don't count, because platforms that import each other's calendars block the nights booked elsewhere. Booking.com can label a date you closed by hand the same way as a booking, so check there first if a warning is unexpected.
+
 The **Turnarounds this month** figure counts all three kinds for the current calendar month, for the property selected in the switcher.
 
 > Your `.env` file is listed in `.gitignore` and will never be committed.

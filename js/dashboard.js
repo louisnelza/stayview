@@ -716,6 +716,27 @@ function renderBookings() {
 
 // ── Calendar ──────────────────────────────────────────────────
 
+// The coloured part of one property's night (see calendarNight)
+function calNightHtml(n) {
+  if (n.kind === 'double')  return '<i class="cal-fill is-double"></i>';
+  if (n.kind === 'blocked') return '<i class="cal-fill src-blocked"></i>';
+  const arriving = `src-${escHtml(n.entry.source)}`;
+  return n.leaving
+    ? `<i class="cal-fill is-leaving src-${escHtml(n.leaving.source)}"></i><i class="cal-fill is-arriving ${arriving}"></i>`
+    : `<i class="cal-fill ${arriving}"></i>`;
+}
+
+function calNightTip(n, property) {
+  const line = (b, note = '') => {
+    const src = b.isBlocked ? 'blocked' : b.source;
+    return `<br><span class="tip-src src-${escHtml(src)}">${escHtml((b.isBlocked ? 'Blocked' : (b.summary || 'Guest')) + note)}</span>`;
+  };
+  const head = property ? `<br><span class="tip-prop">${escHtml(property)}</span>` : '';
+  if (n.kind === 'double') return head + '<br><b class="tip-double">Possible double booking</b>' + n.stays.map(b => line(b)).join('');
+  if (n.kind === 'stay' && n.leaving) return head + line(n.leaving, ' leaves') + line(n.entry, ' arrives');
+  return head + line(n.entry);
+}
+
 function renderCalendar() {
   document.getElementById('cal-title').textContent = MONTHS[calMonth] + ' ' + calYear;
   const firstDay = new Date(calYear, calMonth, 1);
@@ -727,9 +748,12 @@ function renderCalendar() {
   while (grid.children.length > 7) grid.removeChild(grid.lastChild);
 
   const now = today();
+  // One lane per property, so stays at different properties never look like a clash
   const calBookings = visibleBookings();
-  const on = date => calBookings.filter(b => b.start <= date && b.end > date);
-  const sourcesOn = date => [...new Set(on(date).map(b => b.isBlocked ? 'blocked' : b.source))].sort();
+  const ids = currentProperty === 'all'
+    ? [...new Set([...properties.map(p => p.id), ...calBookings.map(b => b.propertyId)])]
+    : [currentProperty];
+  const lanes = ids.map(id => ({ name: propertyName(id), entries: calBookings.filter(b => b.propertyId === id) }));
 
   for (let i = 0; i < dow; i++) {
     const el = document.createElement('div');
@@ -740,28 +764,22 @@ function renderCalendar() {
     const date = new Date(calYear, calMonth, d);
     const el   = document.createElement('div');
     el.className  = 'cal-day';
-    el.textContent = d;
+    el.innerHTML  = `<span class="cal-num">${d}</span>`;
     if (date.getTime() === now.getTime()) el.classList.add('today');
     if (hasTurnaroundOn(turnaroundDays, localYmd(date), currentProperty)) el.classList.add('turnaround');
 
-    const matching = on(date);
-    if (matching.length > 0) {
-      const srcs = sourcesOn(date);
-      const key  = srcs.join('|');
-      if (srcs.length === 1) {
-        el.classList.add('booked', 'src-' + srcs[0]);
-      } else {
-        el.classList.add('multi');
-        el.style.setProperty('--c1', `var(--${srcs[0]})`);
-        el.style.setProperty('--c2', `var(--${srcs[1]})`);
-      }
-      // Round the ends of each run so consecutive nights read as one stay
-      if (sourcesOn(addDays(date, -1)).join('|') !== key) el.classList.add('cap-l');
-      if (sourcesOn(addDays(date, 1)).join('|')  !== key) el.classList.add('cap-r');
-      el.dataset.tip = `<b>${fmtDay(date)}</b>` + matching.map(b => {
-        const src = b.isBlocked ? 'blocked' : b.source;
-        return `<span class="tip-src src-${escHtml(src)}">${escHtml(b.isBlocked ? 'Blocked' : (b.summary || 'Guest'))}</span>`;
-      }).join('<br>');
+    const nights = lanes.map(l => calendarNight(l.entries, date));
+    if (nights.some(Boolean)) {
+      el.classList.add('taken');
+      if (nights.some(n => n && n.kind === 'double')) el.classList.add('double');
+      el.insertAdjacentHTML('afterbegin', nights.map((n, i) => {
+        if (!n) return '<span class="cal-lane"></span>';
+        // Round the ends of each run so consecutive nights read as one stay
+        const caps = (sameCalendarRun(calendarNight(lanes[i].entries, addDays(date, -1)), n) ? '' : ' cap-l')
+                   + (sameCalendarRun(n, calendarNight(lanes[i].entries, addDays(date, 1))) ? '' : ' cap-r');
+        return `<span class="cal-lane${caps}">${calNightHtml(n)}</span>`;
+      }).join(''));
+      el.dataset.tip = `<b>${fmtDay(date)}</b>` + nights.map((n, i) => n ? calNightTip(n, lanes.length > 1 && lanes[i].name) : '').join('');
     }
     grid.appendChild(el);
   }
@@ -943,8 +961,8 @@ function makeDemoBookings() {
     b('airbnb',     null,  6, 2, true,   null, 1),
     // Property 2 — Durban City Apartment
     b('airbnb',     'Airbnb Guest',       1, 3, false, null, 2),
-    b('booking',    'Booking.com Guest',  4, 4, false, null, 2), // checks out day 4 → same-day swap
-    b('lekkeslaap', 'Sarel du Plessis',   4, 5, false, ls('LS-DEMO04', 'Sarel du Plessis', 'sarel@example.co.za',  '+27723334444'), 2), // checks in day 4 → same-day swap
+    b('booking',    'Booking.com Guest',  4, 4, false, null, 2), // checks out day 8 → same-day swap
+    b('lekkeslaap', 'Sarel du Plessis',   8, 5, false, ls('LS-DEMO04', 'Sarel du Plessis', 'sarel@example.co.za',  '+27723334444'), 2), // checks in day 8 → same-day swap
     b('airbnb',     'Airbnb Guest',      20, 3, false, null, 2),
     b('booking',    'Booking.com Guest', 28, 6, false, null, 2),
     b('lekkeslaap', null, 18, 1, true,   null, 2),
