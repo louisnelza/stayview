@@ -254,6 +254,39 @@ function countTurnaroundsInMonth(turnarounds, year, monthIndex, propertyId = 'al
   return count;
 }
 
+// ── Month calendar ───────────────────────────────────────────
+// What the calendar shows for one property on the night starting on `date`.
+// Pass that property's entries only. Returns null for an open night, or:
+//   { kind: 'double',  stays }           two or more stays share the night
+//   { kind: 'stay',    entry, leaving }  one stay; `leaving` is the stay that
+//                                        checks out the day this one checks in
+//   { kind: 'blocked', entry }           blocked, with no stay
+// A block on the same night as a stay is ignored: platforms that import each
+// other's calendars block the nights booked elsewhere.
+function calendarNight(entries, date) {
+  const tonight = entries.filter(b => b.start <= date && b.end > date);
+  const stays   = tonight.filter(b => !b.isBlocked);
+  if (stays.length > 1) return { kind: 'double', stays };
+  if (stays.length === 1) {
+    const [entry] = stays;
+    const arrives = localYmd(entry.start) === localYmd(date);
+    const leaving = arrives && entries.find(b => !b.isBlocked && b.start < date && localYmd(b.end) === localYmd(date));
+    return { kind: 'stay', entry, leaving: leaving || null };
+  }
+  return tonight.length ? { kind: 'blocked', entry: tonight[0] } : null;
+}
+
+// Whether the calendar should draw night `b` as a continuation of the night
+// before it, `a` (both from calendarNight), instead of ending one run and
+// starting another. A changeover day counts: its first half still belongs to
+// the guest who is leaving.
+function sameCalendarRun(a, b) {
+  if (!a || !b) return false;
+  if (b.kind === 'stay' && b.leaving) return a.kind === 'stay' && a.entry === b.leaving;
+  if (a.kind !== b.kind) return false;
+  return a.kind !== 'stay' || a.entry === b.entry;
+}
+
 // ── Direct bookings blocked on the platforms? ───────────────
 // A direct booking only exists in StayView, so its nights have to be
 // blocked on each platform by hand (#77). The platforms import each other's
@@ -415,5 +448,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
 }

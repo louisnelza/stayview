@@ -20,6 +20,7 @@
   --cream-ink: #12171b;
   --ok:        #63d8a6;
   --danger:    #ff8a80;
+  --clash:     #d32f3c;  /* solid fill, so it can't pass for Airbnb's coral */
   --focus:     var(--cream);
 
   --r-lg: 20px;
@@ -425,25 +426,30 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
 .cal-dow { font-size: 10.5px; color: var(--text-3); text-align: center; padding: 0 0 8px; letter-spacing: .08em; text-transform: uppercase; }
 .cal-day {
   position: relative; height: 38px;
-  display: flex; align-items: center; justify-content: center;
+  display: flex; flex-direction: column;
   font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-2);
   cursor: default;
 }
 .cal-day.other { visibility: hidden; }
-.cal-day.booked {
-  color: var(--text);
-  background: color-mix(in srgb, var(--src) 32%, transparent);
+.cal-day.taken { color: var(--text); }
+/* One lane per property; a changeover day splits its lane diagonally */
+.cal-day .cal-num { position: absolute; inset: 0; display: grid; place-items: center; }
+.cal-lane { position: relative; flex: 1; width: 100%; overflow: hidden; }
+.cal-lane + .cal-lane { margin-top: 2px; }
+.cal-lane.cap-l { border-top-left-radius: 10px;  border-bottom-left-radius: 10px; }
+.cal-lane.cap-r { border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
+.cal-fill { position: absolute; inset: 0; background: color-mix(in srgb, var(--src) 32%, transparent); }
+.cal-fill.is-leaving  { clip-path: polygon(0 0, calc(68% - 2px) 0, calc(32% - 2px) 100%, 0 100%); }
+.cal-fill.is-arriving { clip-path: polygon(calc(68% + 2px) 0, 100% 0, 100% 100%, calc(32% + 2px) 100%); }
+.cal-fill.is-double   { background: var(--clash); }
+.cal-day.double { color: #fff; font-weight: 600; }
+.cal-day.double .cal-num::after {
+  content: '!'; position: absolute; top: 2px; right: 5px; font-size: 11px; font-weight: 700; line-height: 1;
 }
-.cal-day.multi {
-  color: var(--text);
-  background: linear-gradient(135deg,
-    color-mix(in srgb, var(--c1) 36%, transparent) 50%,
-    color-mix(in srgb, var(--c2) 36%, transparent) 50%);
-}
-.cal-day.cap-l { border-top-left-radius: 10px;  border-bottom-left-radius: 10px; }
-.cal-day.cap-r { border-top-right-radius: 10px; border-bottom-right-radius: 10px; }
 .cal-day.today { color: var(--cream); font-weight: 600; }
+.cal-day.today.double { color: #fff; }
 .cal-day.today::before {
+  z-index: 1; /* above the lanes */
   content: ''; position: absolute; inset: 3px 50%; width: 30px; margin-left: -15px;
   border: 1.5px solid var(--cream); border-radius: 50%;
 }
@@ -456,7 +462,8 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
 .cal-key { width: 11px; height: 11px; border-radius: 50%; flex: none; }
 .cal-key.today { border: 1.5px solid var(--cream); }
 .cal-key.turn  { width: 5px; height: 5px; background: var(--cream); margin: 0 3px; }
-.cal-key.multi { border-radius: 3px; background: linear-gradient(135deg, var(--airbnb) 50%, var(--booking) 50%); opacity: .7; }
+.cal-key.swap  { width: 14px; border-radius: 3px; background: linear-gradient(120deg, var(--airbnb) 42%, transparent 42% 58%, var(--booking) 58%); opacity: .7; }
+.cal-key.double { display: grid; place-items: center; width: 13px; height: 13px; border-radius: 3px; background: var(--clash); color: #fff; font-size: 10px; font-weight: 700; font-style: normal; line-height: 1; }
 
 /* ── Tooltip ──────────────────────────────────────────────────*/
 .tip {
@@ -469,6 +476,8 @@ main { padding: 0 32px 72px; max-width: 1400px; margin: 0 auto; }
 }
 .tip b { display: block; color: var(--text); font-weight: 500; font-size: 13px; }
 .tip .tip-src { display: inline-flex; align-items: center; gap: 6px; }
+.tip .tip-prop { color: var(--text-3); }
+.tip .tip-double { color: var(--danger); }
 .tip .tip-src::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--src); }
 .tip .tip-line + .tip-line { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
 
