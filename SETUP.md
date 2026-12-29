@@ -35,6 +35,28 @@ TURNAROUND_GAP_DAYS=3
 
 Use 0 to turn this reminder off. Checkout-day and same-day turnaround reminders always appear. After changing it, save `config.txt` and reload the dashboard page in your browser (the Refresh button doesn't pick up this setting). See the README for more.
 
+### Optional: new booking alerts on Telegram
+
+StayView can send you a Telegram message when a new booking comes in. It never includes guest details.
+
+1. In Telegram, message **@BotFather**, send `/newbot` and follow the steps. It gives you a token. Keep it private.
+2. Open your new bot and send it any message.
+3. Add the token to `config.txt`:
+   ```
+   TELEGRAM_BOT_TOKEN=your token
+   ```
+4. Open a terminal in the StayView folder and run the command for your computer:
+   - **Windows:** `.\stayview-win.exe --test-telegram`
+   - **Mac:** `./stayview-macos --test-telegram`
+   - **Linux:** `./stayview-linux --test-telegram`
+5. It lists the chats that have written to your bot. Check that the name is yours, then add its line to `config.txt`:
+   ```
+   TELEGRAM_CHAT_ID=your number
+   ```
+6. Run the command from step 4 again. A test message should arrive. Then start StayView, or restart it if it was running.
+
+See the README for what triggers an alert.
+
 ### Where to find your iCal URLs
 
 **Airbnb**

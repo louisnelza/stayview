@@ -7,6 +7,8 @@ const { BookingHistory, HistoryFileError } = require("./history.js");
 const { parseSummaryRange, summariseProperty } = require("./summary.js");
 const { fetchUrl } = require("./fetch-url.js");
 const { BookingsFileError, readBookingsFile, writeBookingsFile } = require("./bookings-file.js");
+const { AlertQueue } = require("./alerts.js");
+const { telegramSettings, sendTelegram, testTelegram } = require("./telegram.js");
 const { MAX_NIGHTS, RateLimiter, RequestError, parseBookingRequest, readBody, requireJson } = require("./booking-request.js");
 
 // ── Config loading ───────────────────────────────────────────
@@ -262,6 +264,17 @@ const knownUids = new KnownUidStore(path.join(getBaseDir(), "known-uids.json"));
 // Every stay and block seen is kept in bookings-history.json (#86).
 const bookingHistory = new BookingHistory(path.join(getBaseDir(), "bookings-history.json"));
 
+// New booking alerts, sent through Telegram if it is set up (#54)
+const alerts = new AlertQueue(path.join(getBaseDir(), "pending-alerts.json"), () => {
+  const settings = telegramSettings();
+  return settings.chatId ? text => sendTelegram(settings, text) : null;
+});
+
+function sendAlerts(property, source, bookings) {
+  alerts.add(source, bookings, getProperties().length > 1 ? property.name : null);
+  alerts.flush();
+}
+
 // Direct bookings belong to the first property unless they say otherwise
 function directBookingsOf(property, isFirst, bookings) {
   return bookings.filter(b => (b.propertyId ? b.propertyId === property.id : isFirst));
@@ -302,16 +315,19 @@ function detectBookingChanges(property, source, text) {
     return;
   }
   result.removed.forEach(uid => console.log(`  [diff] ${sourceKey} UID no longer in feed: ${uid}`));
-  if (result.added.length > 0) handleNewBookings(property, source, result.added);
+  const returning = result.added.filter(b => bookingHistory.isReturning(property.id, source, b));
+  if (returning.length > 0) console.log(`  [diff] ${sourceKey} back in the feed: ${returning.length}`);
+  const added = result.added.filter(b => !returning.includes(b));
+  if (added.length > 0) handleNewBookings(property, source, added);
 }
 
-// Notification senders (Telegram, ntfy, email — #54–#57) hook in here.
 function handleNewBookings(property, source, bookings) {
   const label = SOURCE_LABELS[source] || source;
   for (const b of bookings) {
     console.log(`  [diff] New ${label} booking — ${property.name}: ${b.summary}, ` +
       `${fmtFull(b.start)} → ${fmtFull(b.end)} (${b.nights} night${b.nights !== 1 ? 's' : ''})`);
   }
+  sendAlerts(property, source, bookings);
 }
 
 // Store a successful fetch in the cache and check it for new bookings
@@ -651,6 +667,7 @@ async function handleRequest(req, res) {
         recordDirectBookings();
         const properties = getProperties();
         await Promise.all(properties.map(fetchPropertySources));
+        alerts.flush();
       } catch(e) {
         console.error('[calendars] Force refresh error:', e.message);
       }
@@ -856,6 +873,7 @@ async function handleRequest(req, res) {
       saveBookings(bookings);
       recordDirectBookings();
       console.log(`  [direct booking] ${name} — ${checkin} to ${checkout} (${nights} nights)`);
+      sendAlerts(cfg, "direct", [{ start, end, nights }]);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ success: true, booking }));
     } catch(e) {
@@ -937,7 +955,12 @@ const server = http.createServer((req, res) => {
 });
 
 const PORT = 3456;
-server.listen(PORT, '0.0.0.0', () => {
+
+// `node server.js --test-telegram` checks the Telegram settings, then stops
+if (process.argv.includes("--test-telegram")) {
+  loadConfig();
+  testTelegram().then(code => { process.exitCode = code; });
+} else server.listen(PORT, '0.0.0.0', () => {
   const { networkInterfaces } = require('os');
   const nets = networkInterfaces();
   let localIp = 'localhost';
@@ -950,4 +973,8 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  Local:   http://localhost:${PORT}`);
   console.log(`  Network: http://${localIp}:${PORT}\n`);
   startBackgroundRefresh();
+  const telegram = telegramSettings();
+  if (telegram.problem) console.warn(`[alerts] New booking alerts are off: ${telegram.problem}`);
+  else if (telegram.chatId) console.log("[alerts] New booking alerts go to Telegram");
+  alerts.flush();   // any left from before a restart
 });

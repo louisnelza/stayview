@@ -23,3 +23,5 @@ ical-cache.json
 known-uids.json
 # Booking history (cannot be rebuilt from the feeds)
 bookings-history.json*
+# New booking alerts that have not been sent yet
+pending-alerts.json*
