@@ -108,12 +108,16 @@ Open `http://localhost:3456` in your browser.
 
 Guests can book directly at `http://your-server:3456/book` without going through a platform.
 
-> **⚠️ Don't put StayView on the internet as it is.** It has no login. Anyone who can open the booking page can also open the dashboard, see and delete your direct bookings with the guests' contact details, and read your private calendar links. Keep it on your home network. To offer `/book` to guests, put a reverse proxy in front that asks for a password on everything except `/book`, `/js/`, `/css/`, `/api/property`, `/api/availability` and `/api/book`. Match those `/api/` paths exactly: `/api/bookings` holds the guest details.
+> **⚠️ Don't put StayView on the internet as it is.** It has no login. Anyone who can open the booking page can also open the dashboard, and see and delete your direct bookings with the guests' contact details. Keep it on your home network. To offer `/book` to guests, put a reverse proxy in front that asks for a password on everything except `/book`, `/js/`, `/css/`, `/api/property`, `/api/availability` and `/api/book`. Match those `/api/` paths exactly: `/api/bookings` holds the guest details.
 
 **Double-booking protection.** The page shows a night as taken if it is booked or blocked on any platform feed, or already has a direct booking. When a guest sends a request, the server fetches every platform feed again before accepting it:
 
 - If a platform can't be reached, its cached copy is used only if it is under an hour old. Otherwise the request is refused with "We can't confirm availability right now", rather than treating that platform's nights as free.
 - To keep the page fast, it reuses feeds fetched in the last 10 minutes. If a platform has never been read successfully, the page tells guests that some dates shown as free may already be taken.
+
+**Limits on booking requests.** One address can send 20 requests an hour, for up to 365 nights each. Behind a reverse proxy, all guests share one address, so they share that limit.
+
+**Other websites are kept out.** Browsers only let StayView's own pages read it, book or delete bookings, and the dashboard can't be shown inside another page. This isn't a login: other programs on your network can still use StayView, and so can a website that manages to pose as StayView's own address. A script that sends bookings to `/api/book` must use `Content-Type: application/json`.
 
 To manually capture a walk-in or phone booking, add an entry to `bookings.json` in the same folder as `server.js`:
 
@@ -321,7 +325,7 @@ cd ~/stayview && git pull && sudo systemctl restart stayview
 
 ## Deploying to Render (live URL)
 
-> **⚠️ A Render address is public and StayView has no login.** If you add your real calendar links, anyone with the address can see your bookings and read those links. Use Render for the demo, and see the [warning about the booking page](#direct-booking-engine).
+> **⚠️ A Render address is public and StayView has no login.** If you add your real calendar links, anyone with the address can see your bookings. Use Render for the demo, and see the [warning about the booking page](#direct-booking-engine).
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy)
 

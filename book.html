@@ -151,19 +151,19 @@
     <div class="form-grid">
       <div class="field full">
         <label for="g-name">First &amp; last name</label>
-        <input type="text" id="g-name" placeholder="Jane Smith" autocomplete="name">
+        <input type="text" id="g-name" maxlength="100" placeholder="Jane Smith" autocomplete="name">
       </div>
       <div class="field">
         <label for="g-email">Email</label>
-        <input type="email" id="g-email" placeholder="jane@email.com" autocomplete="email">
+        <input type="email" id="g-email" maxlength="200" placeholder="jane@email.com" autocomplete="email">
       </div>
       <div class="field">
         <label for="g-phone">Phone <span class="opt">optional</span></label>
-        <input type="tel" id="g-phone" placeholder="+27 82 000 0000" autocomplete="tel">
+        <input type="tel" id="g-phone" maxlength="40" placeholder="+27 82 000 0000" autocomplete="tel">
       </div>
       <div class="field full">
         <label for="g-message">Message to host <span class="opt">optional</span></label>
-        <textarea id="g-message" placeholder="Arrival time, special requests, questions…"></textarea>
+        <textarea id="g-message" maxlength="2000" placeholder="Arrival time, special requests, questions…"></textarea>
       </div>
     </div>
     <div class="error-msg" id="form-error" role="alert"></div>

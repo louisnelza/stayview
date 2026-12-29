@@ -97,7 +97,7 @@ function isDateBlocked(dateStr) {
 // after it. Guests may leave on the morning the next guest arrives.
 function latestCheckout(checkin) {
   const d = parseYmd(checkin);
-  for (let i = 0; i < 366; i++) {
+  for (let i = 0; i < 365; i++) { // the longest stay the server accepts
     d.setDate(d.getDate() + 1);
     if (isDateBlocked(localYmd(d))) break;
   }
