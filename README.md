@@ -28,6 +28,7 @@ A self-hosted dashboard that aggregates bookings from **Airbnb**, **Booking.com*
 - **Platform filters** — only shows filters for platforms you have configured, plus direct bookings
 - **Auto-refresh** — server-side polling keeps data current without manual refresh
 - **Platform downtime resilience** — cached iCal data served when a platform is temporarily unavailable
+- **New booking alerts** — an optional Telegram message when a booking comes in ([details](#new-booking-alerts))
 - **Lekkeslaap booking link** — opens the booking on Lekkeslaap from its card. Guest name, reference, email and cell are shown only if the calendar includes them; since November 2026 Lekkeslaap has been leaving them out
 - **Booking history** — past stays stay on the dashboard after the platforms drop them, on a History page that shows each month at a glance ([details](#booking-history))
 - **Summary endpoint** — stays, open nights, gaps and turnovers as JSON for scripts and AI agents ([details](#summary-endpoint))
@@ -93,6 +94,35 @@ On the month calendar, a day when one guest leaves and the next arrives is split
 A night in solid red with a **!** is a possible double booking: two or more stays on the same night at the same property. Blocked dates don't count, because platforms that import each other's calendars block the nights booked elsewhere. Booking.com can label a date you closed by hand the same way as a booking, so check there first if a warning is unexpected. A direct booking whose nights you closed on Booking.com is the most likely case; blocking on Airbnb or Lekkeslaap instead avoids it.
 
 The **Turnarounds this month** figure counts all three kinds for the current calendar month, for the property selected in the switcher.
+
+#### New booking alerts
+
+StayView can send you a Telegram message when a new booking appears on a platform or someone sends a request through `/book`:
+
+```
+New Airbnb booking
+Fri, 07 May 2027 to Sun, 09 May 2027
+2 nights
+```
+
+Alerts are off until you set them up:
+
+1. In Telegram, open a chat with [@BotFather](https://t.me/BotFather), send `/newbot` and follow the steps. It gives you a token. Keep it private, because anyone who has it controls the bot.
+2. Open your new bot and send it any message. A bot can't write to you first.
+3. Add the token to `.env` (or `config.txt`): `TELEGRAM_BOT_TOKEN=...`
+4. Run `node server.js --test-telegram` in the StayView folder. It lists the chats that have written to the bot. Add yours: `TELEGRAM_CHAT_ID=...`
+5. Run the same command again. A test message should arrive.
+6. Restart StayView.
+
+With an executable, use its name instead of `node server.js`, for example `./stayview-linux --test-telegram`.
+
+Good to know:
+
+- **They aren't instant.** A platform has to update its calendar first, and StayView checks every 2 hours unless you change `POLL_INTERVAL_MINUTES`. Requests through `/book` are sent straight away.
+- **What is sent** — the platform, the dates and the number of nights, plus the property's name if you have more than one. Guest names, contact details and booking references are left out, because the message passes through Telegram.
+- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again at every calendar check until the stay is over.
+- **Dates you close by hand on Booking.com** can trigger an alert too, because its calendar labels them the same way as a booking.
+- **No alert** for cancellations, changed dates, or bookings that were already there when a calendar was first read.
 
 > Your `.env` file is listed in `.gitignore` and will never be committed.
 
@@ -377,6 +407,7 @@ These files are created automatically and are listed in `.gitignore`:
 | `ical-cache.json` | Cached iCal data — serves stale data during platform outages |
 | `bookings-history.json` | Every stay and blocked period seen so far. Back it up: it can't be rebuilt from the platforms |
 | `known-uids.json` | Booking UIDs already seen per source — used to detect new bookings |
+| `pending-alerts.json` | New booking alerts that haven't been sent yet |
 
 ## Stack
 
