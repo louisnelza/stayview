@@ -600,8 +600,11 @@ const bookingLimiter = new RateLimiter(20, 60 * 60 * 1000);
 
 // Shows where a calendar link points without the private part of it
 function maskUrl(url) {
-  try { return `${new URL(url).origin}/… (${url.length} characters)`; }
-  catch(e) { return `not a valid link (${url.length} characters)`; }
+  try {
+    const { protocol, host } = new URL(url);
+    if (host) return `${protocol}//${host}/… (${url.length} characters)`;
+  } catch(e) {}
+  return `not a valid link (${url.length} characters)`;
 }
 
 async function handleRequest(req, res) {
@@ -726,6 +729,9 @@ async function handleRequest(req, res) {
   }
 
   if (pathname === "/" || pathname === "/index.html") {
+    // Another website could show the dashboard invisibly inside its own page
+    // and trick someone into clicking Delete. /book may still be embedded.
+    res.setHeader("X-Frame-Options", "DENY");
     sendAppFile(res, "index.html", "text/html; charset=utf-8", "index.html not found");
     return;
   }

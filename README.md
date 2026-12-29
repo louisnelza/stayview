@@ -117,7 +117,7 @@ Guests can book directly at `http://your-server:3456/book` without going through
 
 **Limits on booking requests.** One address can send 20 requests an hour, for up to 365 nights each. Behind a reverse proxy, all guests share one address, so they share that limit.
 
-**Other websites can't use StayView.** Browsers only let StayView's own pages read it, book or delete bookings. Scripts and other programs on your network aren't affected.
+**Other websites are kept out.** Browsers only let StayView's own pages read it, book or delete bookings, and the dashboard can't be shown inside another page. This isn't a login: other programs on your network can still use StayView, and so can a website that manages to pose as StayView's own address. A script that sends bookings to `/api/book` must use `Content-Type: application/json`.
 
 To manually capture a walk-in or phone booking, add an entry to `bookings.json` in the same folder as `server.js`:
 

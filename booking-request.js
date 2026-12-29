@@ -37,14 +37,16 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
       chunks.push(chunk);
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    // The guest's connection was lost, so there is nobody left to answer
+    req.on("error", () => reject(new RequestError(400, "The request was interrupted")));
   });
 }
 
 function textField(body, field, required) {
   const value = body[field] ?? "";
   if (typeof value !== "string") throw new RequestError(400, `Please check your ${field}`);
-  const text = value.trim();
+  // Line breaks belong in a message only: elsewhere they could fake log lines
+  const text = (field === "message" ? value : value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")).trim();
   if (required && !text) throw new RequestError(400, "Missing required fields");
   if (text.length > MAX_LENGTH[field]) {
     throw new RequestError(400, `Your ${field} is too long (${MAX_LENGTH[field]} characters at most)`);
@@ -66,7 +68,9 @@ function parseBookingRequest(json, maxGuests) {
   if (!EMAIL.test(email)) throw new RequestError(400, "Please enter a valid email address.");
 
   // The booking page sends the number of guests as text
-  const guests = /^\d{1,4}$/.test(String(body.guests ?? 1)) ? Number(body.guests ?? 1) : 0;
+  const sent = body.guests ?? 1;
+  const isCount = typeof sent === "number" || (typeof sent === "string" && /^\d{1,4}$/.test(sent));
+  const guests = isCount && Number.isInteger(Number(sent)) ? Number(sent) : 0;
   if (guests < 1 || guests > maxGuests) {
     throw new RequestError(400, `Please choose between 1 and ${maxGuests} guests`);
   }
