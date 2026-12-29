@@ -79,7 +79,7 @@ Legacy single-property format still works too — see `.env.example` for details
 
 #### Turnaround reminders
 
-The dashboard marks the days a unit needs attention between guests, with a dot on the calendar and a banner above the booking on the day:
+The dashboard marks the days a unit needs attention between guests, with a dot on the calendar and a banner above the booking on the day. Same-day turnarounds also get a banner up to 7 days ahead, so you can plan the cleaning, and a [Telegram message](#new-booking-alerts) the day before if you have set that up:
 
 | Reminder | When it appears |
 |---|---|
@@ -118,10 +118,11 @@ With an executable, use its name instead of `node server.js`, for example `./sta
 
 Good to know:
 
+- **Same-day turnarounds** — you also get a message the day before one guest leaves and the next arrives, from 09:00 by the clock of the computer StayView runs on. It is sent once. If the booking that causes it only appears later that day, it is sent then. If a booking is cancelled afterwards, there is no follow-up.
 - **They aren't instant.** A platform has to update its calendar first, and StayView checks every 2 hours unless you change `POLL_INTERVAL_MINUTES`. Requests through `/book` are sent straight away.
 - **What is sent** — the platform, the dates and the number of nights, plus the property's name if you have more than one. Guest names, contact details and booking references are left out, because the message passes through Telegram.
-- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again until the stay is over: after 5 minutes at first, then less often, at most an hour apart.
-- **Dates you close by hand on Booking.com** can trigger an alert too, because its calendar labels them the same way as a booking.
+- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again until the stay is over: after 5 minutes at first, then less often, at most an hour apart. A turnaround reminder is dropped at midnight, when it no longer applies.
+- **Dates you close by hand on Booking.com** can trigger an alert or a turnaround reminder too, because its calendar labels them the same way as a booking.
 - **Cancellations and changed dates** don't have alerts of their own. If a platform gives a booking a new ID when its dates change, it arrives as a new booking.
 - **A booking that drops out of a calendar and comes back** within a day, with the same dates, isn't announced again.
 - **No alert** for bookings that were already there when a calendar was first read.

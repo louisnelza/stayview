@@ -187,7 +187,7 @@ function findTurnarounds(bookings, gapDaysFor = () => TURNAROUND_GAP_DAYS) {
   // Returns Map of propertyId -> Map of dateStr -> { type: 'swap'|'checkout'|'checkin', propertyId }
   const byProperty = new Map();
   for (const bk of bookings) {
-    if (bk.isBlocked) continue;
+    if (bk.isBlocked || !(nightsBetween(bk.start, bk.end) > 0)) continue;   // no nights, no guest
     if (!byProperty.has(bk.propertyId)) byProperty.set(bk.propertyId, []);
     byProperty.get(bk.propertyId).push(bk);
   }
@@ -231,6 +231,17 @@ function findTurnarounds(bookings, gapDaysFor = () => TURNAROUND_GAP_DAYS) {
     }
   }
   return turnarounds;
+}
+
+// The same-day swaps that `b` checks in or out on, if they are 1 to `maxDays`
+// days after `from`, earliest first: [{ date, days }].
+function upcomingSwaps(turnarounds, b, from, maxDays) {
+  return [b.start, b.end]
+    .map(date => ({ date, days: nightsBetween(from, date) }))
+    .filter(({ date, days }) => {
+      const entry = turnaroundOn(turnarounds, b.propertyId, localYmd(date));
+      return days >= 1 && days <= maxDays && !!entry && entry.type === 'swap';
+    });
 }
 
 // The turnaround entry for one property on one date, or undefined.
@@ -456,5 +467,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, latestHistoryYear, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, latestHistoryYear, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, upcomingSwaps, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
 }

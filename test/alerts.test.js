@@ -10,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const { spawn } = require("node:child_process");
-const { AlertQueue, alertText } = require("../alerts.js");
+const { AlertQueue, alertText, turnaroundReminder } = require("../alerts.js");
 const { telegramSettings, sendTelegram, testTelegram } = require("../telegram.js");
 
 const ROOT = path.join(__dirname, "..");
@@ -219,7 +219,15 @@ test("--test-telegram lists chats until the chat ID is set, then sends", async t
 
 // The real server, in a temporary folder. Calendars come from feed.ics and
 // Telegram is down for as long as a file named "down" exists.
+// If clock.txt exists, the server's clock starts at the time in it.
 const PRELOAD = `
+if (require("fs").existsSync("clock.txt")) {
+  const RealDate = Date, shift = new RealDate(require("fs").readFileSync("clock.txt", "utf8")) - RealDate.now();
+  globalThis.Date = class extends RealDate {
+    constructor(...a) { a.length ? super(...a) : super(RealDate.now() + shift); }
+    static now() { return RealDate.now() + shift; }
+  };
+}
 const fs = require("fs"), https = require("https"), { EventEmitter } = require("events"), { PassThrough } = require("stream");
 const answer = (cb, status, text) => { const res = new PassThrough(); res.statusCode = status; res.headers = {}; cb(res); res.end(text); };
 https.get = (o, cb) => { const req = new EventEmitter(); setImmediate(() => { answer(cb, 200, fs.readFileSync("feed.ics", "utf8")); req.emit("close"); }); return req; };
@@ -237,14 +245,14 @@ const feed = (...events) => ["BEGIN:VCALENDAR", ...events.flatMap(([uid, from, t
   ["BEGIN:VEVENT", `UID:${uid}`, `DTSTART;VALUE=DATE:${from}`, `DTEND;VALUE=DATE:${to}`, `SUMMARY:${summary}`, "END:VEVENT"]), "END:VCALENDAR"].join("\r\n");
 
 const FIRST = ["a", "20990501", "20990503", "Reserved"];
-async function startServer(t, config = "", files = {}) {
+async function startServer(t, config = "", files = {}, edit = code => code) {
   const dir = tempDir(t);
   const file = name => path.join(dir, name);
   for (const f of fs.readdirSync(ROOT)) if (/\.(js|html)$/.test(f)) fs.copyFileSync(path.join(ROOT, f), file(f));
   fs.cpSync(path.join(ROOT, "js"), file("js"), { recursive: true });
   const port = await new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
   const code = fs.readFileSync(file("server.js"), "utf8");
-  fs.writeFileSync(file("server.js"), code.replace("const PORT = 3456;", `const PORT = ${port};`));
+  fs.writeFileSync(file("server.js"), edit(code.replace("const PORT = 3456;", `const PORT = ${port};`)));
   fs.writeFileSync(file("preload.js"), PRELOAD);
   fs.writeFileSync(file(".env"), `PROPERTY_1_NAME=Test\nPROPERTY_1_AIRBNB=https://calendar.example/x.ics\nTELEGRAM_BOT_TOKEN=${TOKEN}\nTELEGRAM_CHAT_ID=42\n${config}`);
   fs.writeFileSync(file("feed.ics"), feed(FIRST));
@@ -340,4 +348,103 @@ test("with several properties, the alert says which one", async t => {
   await refresh();
   await until(() => sent().length === 2, "The alerts were not sent");
   assert.deepStrictEqual(sent().map(s => s.split("\n")[1]).sort(), ["Second", "Test"]);
+});
+
+const on = (from, to, extra = {}) => ({ propertyId: 1, start: new Date(2027, 4, from), end: new Date(2027, 4, to), isBlocked: false, summary: "Jane Guest", uid: `REF${from}`, ...extra });
+
+test("a same-day turnaround gives one reminder, from 09:00 the day before", () => {
+  const swap = [on(1, 5), on(5, 8)];
+  const at = (day, hour) => turnaroundReminder(1, swap, null, new Date(2027, 4, day, hour));
+  assert.deepStrictEqual([at(3, 12), at(4, 8), at(5, 9)], [null, null, null]);
+  const due = at(4, 9);
+  assert.match(due.text, /^Same-day turnaround tomorrow\n.*5.* May 2027\nOne guest leaves and the next arrives\.$/);
+  assert.ok(!/Jane|REF/.test(due.text));
+  assert.strictEqual(due.until, "2027-05-05");
+  assert.deepStrictEqual(at(4, 23), due);
+  assert.match(turnaroundReminder(1, swap, "Beach House", new Date(2027, 4, 4, 9)).text, /tomorrow\nBeach House\n/);
+});
+
+test("no reminder without a guest on both sides, or for another property", () => {
+  const eve = new Date(2027, 4, 4, 12);
+  const remind = (...bookings) => turnaroundReminder(1, bookings, null, eve);
+  assert.strictEqual(remind(on(1, 5)), null);
+  assert.strictEqual(remind(on(1, 5), on(6, 8)), null);
+  assert.strictEqual(remind(on(1, 5), on(5, 8, { isBlocked: true })), null);
+  assert.strictEqual(remind(on(1, 5), on(5, 8, { propertyId: 2 })), null);
+});
+
+test("a reminder is sent once, even after a restart, and dropped when it is too late", async t => {
+  const file = path.join(tempDir(t), "pending-alerts.json");
+  const sent = [];
+  const reminder = { key: "turnaround|1|2099-05-05", text: "tomorrow", until: "2099-05-05" };
+  const open = () => new AlertQueue(file, () => async text => { sent.push(text); });
+  const first = open();
+  assert.deepStrictEqual([first.setReminders([reminder]), first.setReminders([reminder])], [true, false]);
+  await first.flush();
+  const second = open();
+  assert.strictEqual(second.setReminders([reminder]), false);
+  second.add("airbnb", [stay()], null);   // saving something else keeps the record
+  await second.flush();
+  const third = open();
+  third.setReminders([reminder, { key: "old", text: "too late", until: "2020-01-01" }]);
+  third.sentKeys.push({ sentKey: "older", until: "2020-01-01" });
+  await third.flush();
+  assert.deepStrictEqual(sent.map(s => s.split("\n")[0]), ["tomorrow", "New Airbnb booking"]);
+  assert.deepStrictEqual(third.pending, []);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")).map(a => a.sentKey), [reminder.key]);   // old records go
+});
+
+test("a reminder is dropped when its turnaround falls away, and takes no other alert with it", async t => {
+  const reminder = { key: "turnaround|1|2099-05-05", text: "tomorrow", until: "2099-05-05" };
+  const waiting = new AlertQueue(path.join(tempDir(t), "a.json"), () => async () => {});
+  waiting.add("airbnb", [stay()], null);
+  waiting.setReminders([reminder]);
+  waiting.setReminders([]);
+  assert.deepStrictEqual(waiting.pending.map(a => a.key), [undefined]);
+
+  // It falls away while it is being sent: the alert behind it must still go
+  const sent = [];
+  const q = new AlertQueue(path.join(tempDir(t), "b.json"), () => async text => { if (sent.length === 0) q.setReminders([]); sent.push(text.split("\n")[0]); });
+  q.setReminders([reminder]);
+  q.add("airbnb", [stay()], null);
+  await q.flush();
+  assert.deepStrictEqual([sent, q.pending], [["tomorrow", "New Airbnb booking"], []]);
+});
+
+// Resolves once the reminder is sent and that is on record
+const reminded = s => s.until(() => s.log().includes("Turnaround reminder sent") && fs.readFileSync(s.file("pending-alerts.json"), "utf8").includes("sentKey"), "The reminder was not sent");
+const EVE = { "clock.txt": "2099-05-02T10:00:00" };   // FIRST ends on 3 May
+
+test("the server sends the reminder once, with a direct booking on one side", async t => {
+  const files = { ...EVE, "bookings.json": JSON.stringify([{ uid: "d1", name: "Jane Guest", checkin: "2099-05-03", checkout: "2099-05-06" }]) };
+  const first = await startServer(t, "", files);
+  await reminded(first);
+  assert.strictEqual(first.sent().length, 1);
+  assert.match(first.sent()[0], /^Same-day turnaround tomorrow\n.*3.* May 2099\n/);
+  assert.ok(!/Jane/.test(first.sent().join()));
+  // A restart reads the same file and stays quiet
+  const again = await startServer(t, "", { ...files, "pending-alerts.json": fs.readFileSync(first.file("pending-alerts.json"), "utf8") });
+  await again.until(() => again.log().includes("[server poll] Done"), "The first read did not finish");
+  await new Promise(r => setTimeout(r, 200));
+  assert.deepStrictEqual(again.sent(), []);
+});
+
+test("reminders also come from the timer, name the property and survive a broken bookings.json", async t => {
+  const swap = feed(FIRST, ["b", "20990503", "20990506", "Reserved"]);
+  const cache = JSON.stringify({ "2:airbnb": { result: { name: "airbnb", propertyId: 2, success: true, data: swap }, fetchedAt: "2099-05-02T07:00:00Z" } });
+  const s = await startServer(t, "POLL_INTERVAL_MINUTES=0\nPROPERTY_2_NAME=Second\nPROPERTY_2_AIRBNB=https://calendar.example/y.ics\n",
+    { ...EVE, "ical-cache.json": cache, "bookings.json": "not json" }, code => code.replace("10 * 60 * 1000;\nlet reminderTimer", "50;\nlet reminderTimer"));
+  await reminded(s);
+  await new Promise(r => setTimeout(r, 200));   // a few more checks
+  assert.strictEqual(s.sent().length, 1);
+  assert.match(s.sent()[0], /tomorrow\nSecond\n/);
+  assert.ok(!s.log().includes("[bookings]"));   // the timer doesn't repeat the problem
+});
+
+test("repeated checks don't hurry the retries", async t => {
+  const files = { ...EVE, "down": "", "pending-alerts.json": JSON.stringify([{ text: "waiting", until: "2099-06-01" }]) };
+  const s = await startServer(t, "POLL_INTERVAL_MINUTES=0\n", files, code => code.replace("10 * 60 * 1000;\nlet reminderTimer", "20;\nlet reminderTimer"));
+  await s.until(() => s.log().includes("Not sent"), "No first attempt");
+  await new Promise(r => setTimeout(r, 300));
+  assert.strictEqual(s.log().split("Not sent").length - 1, 1);
 });

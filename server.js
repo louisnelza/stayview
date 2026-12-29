@@ -7,7 +7,7 @@ const { BookingHistory, HistoryFileError } = require("./history.js");
 const { parseSummaryRange, summariseProperty } = require("./summary.js");
 const { fetchUrl } = require("./fetch-url.js");
 const { BookingsFileError, readBookingsFile, writeBookingsFile } = require("./bookings-file.js");
-const { AlertQueue } = require("./alerts.js");
+const { AlertQueue, turnaroundReminder } = require("./alerts.js");
 const { telegramSettings, sendTelegram, testTelegram } = require("./telegram.js");
 const { MAX_NIGHTS, RateLimiter, RequestError, parseBookingRequest, readBody, requireJson } = require("./booking-request.js");
 
@@ -275,9 +275,44 @@ function sendAlerts(property, source, bookings) {
   alerts.flush();
 }
 
+// Same-day turnarounds are announced the day before (#62). Works from the
+// cached calendars, so it never contacts the platforms.
+const REMINDER_CHECK_MS = 10 * 60 * 1000;
+let reminderTimer = null;
+
+function sendTurnaroundReminders() {
+  if (!telegramSettings().chatId) return;
+  try {
+    const properties = getProperties();
+    let direct = [];
+    try {
+      direct = readBookingsFile(getBookingsPath());   // not loadBookings, which logs a problem every time
+    } catch(e) {
+      if (!(e instanceof BookingsFileError)) throw e;   // the calendars still count
+    }
+    const reminders = properties.map((property, i) => {
+      const bookings = directStays(property, i === 0, direct);
+      for (const [platform, url] of Object.entries(property.sources)) {
+        const cached = url && serverSourceCache[`${property.id}:${platform}`];
+        if (cached) bookings.push(...parseIcal(cached.result.data, platform, property.id));
+      }
+      return turnaroundReminder(property.id, bookings, properties.length > 1 ? property.name : null);
+    }).filter(Boolean);
+    // Only for something new: flushing every time would cut short the wait between retries
+    if (alerts.setReminders(reminders)) alerts.flush();
+  } catch(e) {
+    console.warn("[alerts] Could not check for turnarounds:", e.message);
+  }
+}
+
 // Direct bookings belong to the first property unless they say otherwise
 function directBookingsOf(property, isFirst, bookings) {
   return bookings.filter(b => (b.propertyId ? b.propertyId === property.id : isFirst));
+}
+
+function directStays(property, isFirst, direct) {
+  return directBookingsOf(property, isFirst, direct)
+    .map(b => ({ uid: b.uid, propertyId: property.id, start: parseYmd(b.checkin), end: parseYmd(b.checkout), isBlocked: false }));
 }
 
 function recordDirectBookings() {
@@ -289,9 +324,7 @@ function recordDirectBookings() {
     return;   // already logged; unreadable is not the same as cancelled
   }
   getProperties().forEach((property, i) => {
-    const bookings = directBookingsOf(property, i === 0, direct)
-      .map(b => ({ uid: b.uid, start: parseYmd(b.checkin), end: parseYmd(b.checkout), isBlocked: false }));
-    bookingHistory.record(property.id, "direct", bookings);
+    bookingHistory.record(property.id, "direct", directStays(property, i === 0, direct));
   });
 }
 
@@ -396,6 +429,7 @@ async function serverFetchAll() {
     recordDirectBookings();
     await Promise.all(properties.map(fetchPropertySources));
     console.log(`[server poll] Done at ${new Date().toLocaleTimeString()}`);
+    sendTurnaroundReminders();
   } catch(e) {
     console.error('[server poll] Unexpected error:', e.message);
   }
@@ -453,6 +487,7 @@ function startBackgroundRefresh() {
   const pollIntervalMs = getPollIntervalMs();
   if (pollIntervalMs > 0 && !serverPollTimer) startServerPolling(pollIntervalMs);
   startCachePrimer();
+  if (!reminderTimer) reminderTimer = setInterval(sendTurnaroundReminders, REMINDER_CHECK_MS);
 }
 
 // ── Bookings storage ─────────────────────────────────────────

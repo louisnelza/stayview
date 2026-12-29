@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 - **New booking alerts on Telegram** — an optional message when a booking appears on a platform or someone sends a request through `/book`. It holds the platform, dates and nights, never guest details. Alerts that can't be sent are kept and tried again. `node server.js --test-telegram` helps with the setup. Nothing to install — closes #54
 
+- **Advance warning of same-day turnarounds** — when one guest leaves and the next arrives on the same day, the booking list says so up to 7 days ahead instead of only on the day. If Telegram alerts are set up, a reminder is also sent the day before, from 09:00 — closes #62
+
 ### Security
 - **Other websites could read StayView** — it told browsers that any website may use it, so a page open on a device on the same network could read bookings and guest details, or delete direct bookings. Now only StayView's own pages can. If you call the API from your own web page at another address, that stops working. Scripts and other programs still work, but a script that sends bookings to `/api/book` must now use `Content-Type: application/json`
 - **The dashboard could be shown inside another website** — a page could hide it and trick you into clicking Delete. Browsers now refuse to show it inside another page, including your own; `/book` can still be embedded
