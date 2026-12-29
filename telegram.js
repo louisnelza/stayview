@@ -51,7 +51,7 @@ function callTelegram(token, method, params = {}) {
         try { reply = JSON.parse(text); } catch(e) {}
         if (reply && reply.ok) return resolve(reply.result);
         const why = reply && typeof reply.description === "string" ? `: ${reply.description}` : "";
-        reject(new Error(`Telegram answered ${res.statusCode}${why}`));
+        reject(Object.assign(new Error(`Telegram answered ${res.statusCode}${why}`), { status: res.statusCode }));
       });
     });
     const limit = setTimeout(() => req.destroy(new Error("Telegram took too long to answer")), TIMEOUT_MS);
@@ -87,13 +87,15 @@ async function testTelegram(settings = telegramSettings(), log = console.log) {
     const chats = new Map();
     for (const update of await callTelegram(token, "getUpdates")) {
       const chat = update.message && update.message.chat;
-      if (chat) chats.set(chat.id, chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(" "));
+      if (!chat) continue;
+      const name = chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(" ");
+      chats.set(chat.id, name.replace(/\p{C}+/gu, " "));   // whoever wrote chose it, so no line breaks
     }
     if (chats.size === 0) {
       log("The token works, but nobody has written to the bot yet. Send it any message in Telegram, then run this again.");
       return 1;
     }
-    log("These chats have written to the bot. Add yours to the settings, then run this again:");
+    log("These chats have written to the bot. Anyone can, so check that the name is yours. Add yours to the settings, then run this again:");
     for (const [id, name] of chats) log(`  TELEGRAM_CHAT_ID=${id}   (${name})`);
     return 0;
   } catch(e) {

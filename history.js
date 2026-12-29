@@ -114,6 +114,18 @@ class BookingHistory {
     }
   }
 
+  // Whether a stay just recorded had been seen before. A platform can leave
+  // one out of its calendar for a while; when it returns, it isn't new.
+  // If the history can't be read, the stay counts as new.
+  isReturning(propertyId, source, b) {
+    try {
+      const key = historyKey(b, localYmd(b.start), localYmd(b.end));
+      return this.load().some(r => r.propertyId === propertyId && r.source === source && r.key === key && r.firstSeen < r.lastSeen);
+    } catch (e) {
+      return false;
+    }
+  }
+
   // For /api/history: earliest check-in first, without the booking keys.
   list(now = new Date()) {
     const records = this.load();

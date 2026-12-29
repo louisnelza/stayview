@@ -61,6 +61,47 @@ test("stays that are over, and bookings made while alerts are off, are not sent"
   assert.strictEqual(off.pending.length, 0);
 });
 
+test("a stay that ends today is over; one that ends tomorrow is not", t => {
+  const q = new AlertQueue(path.join(tempDir(t), "pending-alerts.json"), () => async () => {});
+  const now = new Date(2099, 4, 3, 9);
+  q.add("airbnb", [stay()], null, now);
+  assert.strictEqual(q.pending.length, 0);
+  q.add("airbnb", [{ ...stay(), end: new Date(2099, 4, 4) }], null, now);
+  assert.strictEqual(q.pending.length, 1);
+});
+
+test("waiting alerts are retried without a calendar check", async t => {
+  let up = false;
+  const sent = [];
+  const q = new AlertQueue(path.join(tempDir(t), "pending-alerts.json"), () => async text => { if (!up) throw new Error("offline"); sent.push(text); }, 20);
+  const keepAlive = setInterval(() => {}, 1000);   // the retry timer doesn't
+  t.after(() => clearInterval(keepAlive));
+  q.add("airbnb", [stay()], null);
+  await q.flush();
+  assert.strictEqual(sent.length, 0);
+  up = true;
+  for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual([sent.length, q.pending.length], [1, 0]);
+});
+
+test("a message Telegram refuses doesn't hold up the others; an outage stops the round", async t => {
+  const tried = [];
+  let status = 400;
+  const q = new AlertQueue(path.join(tempDir(t), "pending-alerts.json"), () => async text => {
+    tried.push(text.split("\n")[0]);
+    if (text.includes("Airbnb")) throw Object.assign(new Error("no"), { status });
+  });
+  q.add("airbnb", [stay()], null);
+  q.add("booking", [stay()], null);
+  await q.flush();
+  assert.deepStrictEqual([tried.length, q.pending.length], [2, 1]);
+  assert.match(q.pending[0].text, /Airbnb/);
+  status = 429;
+  q.add("booking", [stay()], null);
+  await q.flush();
+  assert.deepStrictEqual([tried.length, q.pending.length], [3, 2]);
+});
+
 test("a damaged file of unsent alerts doesn't stop StayView", t => {
   const file = path.join(tempDir(t), "pending-alerts.json");
   for (const text of ["not json", "{}", "null"]) {
@@ -117,6 +158,26 @@ test("sending: the right request, and failures that never show the token", async
   }
 });
 
+test("a silent or endless answer is given up on", async t => {
+  const settings = { token: TOKEN, chatId: "42" };
+  await t.test("silent", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(https, "request", () => {
+      const req = new EventEmitter();
+      req.end = () => {};
+      req.destroy = e => { req.emit("error", e); req.emit("close"); };
+      return req;
+    });
+    const sending = sendTelegram(settings, "x");
+    t.mock.timers.tick(20 * 1000);
+    await assert.rejects(sending, /took too long/);
+  });
+  await t.test("endless", async t => {
+    await fakeTelegram(t, res => { res.writeHead(200); res.end("x".repeat(2 * 1024 * 1024)); });
+    await assert.rejects(sendTelegram(settings, "x"), /too long/);
+  });
+});
+
 test("a failed connection always gives a reason", async t => {
   t.mock.method(https, "request", options => {
     assert.ok(options.autoSelectFamilyAttemptTimeout >= 1000);
@@ -130,11 +191,11 @@ test("a failed connection always gives a reason", async t => {
 test("--test-telegram lists chats until the chat ID is set, then sends", async t => {
   const lines = [];
   const log = line => lines.push(line);
-  const calls = await fakeTelegram(t, reply(200, { ok: true, result: [{ message: { chat: { id: 42, first_name: "Host" } } }, { edited_message: {} }] }));
+  const calls = await fakeTelegram(t, reply(200, { ok: true, result: [{ message: { chat: { id: 42, first_name: "Ho\nst" } } }, { edited_message: {} }] }));
   assert.strictEqual(await testTelegram(telegramSettings({}), log), 1);
   assert.strictEqual(calls.length, 0);
   assert.strictEqual(await testTelegram(telegramSettings({ TELEGRAM_BOT_TOKEN: TOKEN }), log), 0);
-  assert.match(lines.join("\n"), /TELEGRAM_CHAT_ID=42 {3}\(Host\)/);
+  assert.match(lines.join("\n"), /TELEGRAM_CHAT_ID=42 {3}\(Ho st\)/);
   assert.strictEqual(await testTelegram(telegramSettings({ TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: "42" }), log), 0);
   assert.deepStrictEqual(calls.map(c => c.path.split("/").pop()), ["getUpdates", "sendMessage"]);
   assert.ok(!lines.join("\n").includes("SECRET"));
@@ -159,7 +220,8 @@ https.request = (o, cb) => {
 const feed = (...events) => ["BEGIN:VCALENDAR", ...events.flatMap(([uid, from, to, summary]) =>
   ["BEGIN:VEVENT", `UID:${uid}`, `DTSTART;VALUE=DATE:${from}`, `DTEND;VALUE=DATE:${to}`, `SUMMARY:${summary}`, "END:VEVENT"]), "END:VCALENDAR"].join("\r\n");
 
-test("the server alerts once for each new booking, retries, and never holds up a guest", async t => {
+const FIRST = ["a", "20990501", "20990503", "Reserved"];
+async function startServer(t, config = "", files = {}) {
   const dir = tempDir(t);
   const file = name => path.join(dir, name);
   for (const f of fs.readdirSync(ROOT)) if (/\.(js|html)$/.test(f)) fs.copyFileSync(path.join(ROOT, f), file(f));
@@ -168,9 +230,9 @@ test("the server alerts once for each new booking, retries, and never holds up a
   const code = fs.readFileSync(file("server.js"), "utf8");
   fs.writeFileSync(file("server.js"), code.replace("const PORT = 3456;", `const PORT = ${port};`));
   fs.writeFileSync(file("preload.js"), PRELOAD);
-  fs.writeFileSync(file(".env"), `PROPERTY_1_NAME=Test\nPROPERTY_1_AIRBNB=https://calendar.example/x.ics\nTELEGRAM_BOT_TOKEN=${TOKEN}\nTELEGRAM_CHAT_ID=42\n`);
-  const first = ["a", "20990501", "20990503", "Reserved"];
-  fs.writeFileSync(file("feed.ics"), feed(first));
+  fs.writeFileSync(file(".env"), `PROPERTY_1_NAME=Test\nPROPERTY_1_AIRBNB=https://calendar.example/x.ics\nTELEGRAM_BOT_TOKEN=${TOKEN}\nTELEGRAM_CHAT_ID=42\n${config}`);
+  fs.writeFileSync(file("feed.ics"), feed(FIRST));
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(file(name), text);
 
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(PATH|SYSTEMROOT|TEMP|TMP|TMPDIR|HOME|USERPROFILE)$/i.test(k)));
   const child = spawn(process.execPath, ["--require", "./preload.js", "server.js"], { cwd: dir, env });
@@ -187,15 +249,20 @@ test("the server alerts once for each new booking, retries, and never holds up a
   const refresh = () => fetch(`${base}/calendars?force=1`).then(r => r.text());
   const sent = () => fs.existsSync(file("sent.txt")) ? fs.readFileSync(file("sent.txt"), "utf8").trim().split("\n").map(l => JSON.parse(l.slice(l.indexOf(" "))).text) : [];
   const waiting = () => fs.existsSync(file("pending-alerts.json")) ? JSON.parse(fs.readFileSync(file("pending-alerts.json"), "utf8")).length : 0;
+  await until(() => log.includes("StayView running"), "The server did not start");
+  return { base, file, until, refresh, sent, waiting, log: () => log };
+}
 
-  await until(() => log.includes("baseline set"), "The first read did not finish");
-  assert.match(log, /alerts go to Telegram/);
+test("the server alerts once for each new booking, retries, and never holds up a guest", async t => {
+  const { base, file, until, refresh, sent, waiting, log } = await startServer(t);
+  await until(() => log().includes("baseline set"), "The first read did not finish");
+  assert.match(log(), /alerts go to Telegram/);
 
   // Telegram is down: the alert waits, and blocked dates don't cause one
   fs.writeFileSync(file("down"), "");
-  fs.writeFileSync(file("feed.ics"), feed(first, ["b", "20990601", "20990604", "Reserved"], ["c", "20990701", "20990704", "Airbnb (Not available)"]));
+  fs.writeFileSync(file("feed.ics"), feed(FIRST, ["b", "20990601", "20990604", "Reserved"], ["c", "20990701", "20990704", "Airbnb (Not available)"]));
   await refresh();
-  await until(() => log.includes("Not sent: offline"), "No failed attempt");
+  await until(() => log().includes("Not sent: offline"), "No failed attempt");
   assert.strictEqual(waiting(), 1);
 
   // A guest's request still goes through
@@ -218,5 +285,40 @@ test("the server alerts once for each new booking, retries, and never holds up a
   // The token stays out of the log and the diagnostics page
   const debug = await fetch(`${base}/debug`).then(r => r.text());
   const config = await fetch(`${base}/config`).then(r => r.text());
-  assert.ok(![log, debug, config].some(text => text.includes("SECRET")));
+  assert.ok(![log(), debug, config].some(text => text.includes("SECRET")));
+});
+
+test("a booking that leaves the calendar and comes back is not new", async t => {
+  const { file, until, refresh, sent, log } = await startServer(t);
+  await until(() => log().includes("baseline set"), "The first read did not finish");
+  const b = ["b", "20990601", "20990604", "Reserved"];
+  for (const events of [[FIRST, b], [FIRST], [FIRST, b], [b], [FIRST, b]]) {
+    await new Promise(r => setTimeout(r, 5));
+    fs.writeFileSync(file("feed.ics"), feed(...events));
+    await refresh();
+  }
+  assert.strictEqual(log().split("back in the feed: 1").length - 1, 2);
+  // A new booking still gets through afterwards
+  fs.writeFileSync(file("feed.ics"), feed(FIRST, b, ["c", "20990701", "20990704", "Reserved"]));
+  await refresh();
+  await until(() => sent().length >= 2, "The alerts were not sent");
+  assert.deepStrictEqual(sent().map(s => s.split("\n").length), [3, 3]);   // one property, so no name
+  assert.match(sent()[0], /Jun/);
+  assert.match(sent()[1], /Jul/);
+});
+
+test("alerts left from before a restart are sent at startup, with no calendar checks", async t => {
+  const left = JSON.stringify([{ text: "left over", until: "2099-01-01" }]);
+  const { until, sent } = await startServer(t, "POLL_INTERVAL_MINUTES=0\n", { "pending-alerts.json": left });
+  await until(() => sent().length === 1, "The alert was not sent");
+  assert.deepStrictEqual(sent(), ["left over"]);
+});
+
+test("with several properties, the alert says which one", async t => {
+  const { file, until, refresh, sent, log } = await startServer(t, "PROPERTY_2_NAME=Second\nPROPERTY_2_AIRBNB=https://calendar.example/y.ics\n");
+  await until(() => log().split("baseline set").length === 3, "The first read did not finish");
+  fs.writeFileSync(file("feed.ics"), feed(FIRST, ["b", "20990601", "20990604", "Reserved"]));
+  await refresh();
+  await until(() => sent().length === 2, "The alerts were not sent");
+  assert.deepStrictEqual(sent().map(s => s.split("\n")[1]).sort(), ["Second", "Test"]);
 });

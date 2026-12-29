@@ -1,7 +1,7 @@
 // ── alerts.js ────────────────────────────────────────────────
 // Tells the host about new bookings (#2). Alerts wait in pending-alerts.json
 // until they have been sent, so one isn't lost when the internet is down or
-// StayView restarts; whatever is left is tried again at every calendar check.
+// StayView restarts; whatever is left is tried again every few minutes.
 //
 // Alerts pass through an outside service, so they hold only the platform,
 // the dates and the nights, plus the property's name if there are several.
@@ -23,11 +23,15 @@ function alertText(source, booking, propertyName) {
   ].filter(Boolean).join("\n");
 }
 
+const RETRY_MS = 5 * 60 * 1000;
+
 class AlertQueue {
   // getSend() returns a function that sends one text, or null if alerts are off
-  constructor(filePath, getSend) {
+  constructor(filePath, getSend, retryMs = RETRY_MS) {
     this.filePath = filePath;
     this.getSend = getSend;
+    this.retryMs = retryMs;
+    this.retryTimer = null;
     this.flushing = null;
     this.pending = [];
     try {
@@ -66,22 +70,32 @@ class AlertQueue {
   }
 
   async sendAll() {
-    while (this.pending.length > 0) {
+    let i = 0;
+    while (i < this.pending.length) {
       const send = this.getSend();
       if (!send) return;
-      const [next] = this.pending;
+      const next = this.pending[i];
       if (next.until > localYmd(new Date())) {   // too late to be news otherwise
         try {
           await send(next.text);
           console.log("[alerts] New booking alert sent");
         } catch(e) {
-          console.warn(`[alerts] Not sent: ${e.message}. ${this.pending.length} waiting; trying again at the next calendar check.`);
-          return;
+          console.warn(`[alerts] Not sent: ${e.message}. ${this.pending.length} waiting; trying again in a few minutes.`);
+          this.retryLater();
+          if (e.status !== 400) return;
+          i++;   // Telegram refused this message, but may accept the others
+          continue;
         }
       }
-      this.pending.shift();
+      this.pending.splice(i, 1);
       this.save();
     }
+  }
+
+  retryLater() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this.flush(), this.retryMs);
+    this.retryTimer.unref();
   }
 }
 

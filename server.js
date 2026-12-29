@@ -315,7 +315,10 @@ function detectBookingChanges(property, source, text) {
     return;
   }
   result.removed.forEach(uid => console.log(`  [diff] ${sourceKey} UID no longer in feed: ${uid}`));
-  if (result.added.length > 0) handleNewBookings(property, source, result.added);
+  const returning = result.added.filter(b => bookingHistory.isReturning(property.id, source, b));
+  if (returning.length > 0) console.log(`  [diff] ${sourceKey} back in the feed: ${returning.length}`);
+  const added = result.added.filter(b => !returning.includes(b));
+  if (added.length > 0) handleNewBookings(property, source, added);
 }
 
 function handleNewBookings(property, source, bookings) {
@@ -392,7 +395,6 @@ async function serverFetchAll() {
     recordDirectBookings();
     await Promise.all(properties.map(fetchPropertySources));
     console.log(`[server poll] Done at ${new Date().toLocaleTimeString()}`);
-    alerts.flush();   // any that couldn't be sent earlier
   } catch(e) {
     console.error('[server poll] Unexpected error:', e.message);
   }
@@ -974,4 +976,5 @@ if (process.argv.includes("--test-telegram")) {
   const telegram = telegramSettings();
   if (telegram.problem) console.warn(`[alerts] New booking alerts are off: ${telegram.problem}`);
   else if (telegram.chatId) console.log("[alerts] New booking alerts go to Telegram");
+  alerts.flush();   // any left from before a restart
 });

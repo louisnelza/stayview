@@ -110,19 +110,20 @@ Alerts are off until you set them up:
 1. In Telegram, open a chat with [@BotFather](https://t.me/BotFather), send `/newbot` and follow the steps. It gives you a token. Keep it private, because anyone who has it controls the bot.
 2. Open your new bot and send it any message. A bot can't write to you first.
 3. Add the token to `.env` (or `config.txt`): `TELEGRAM_BOT_TOKEN=...`
-4. Run `node server.js --test-telegram` in the StayView folder. It lists the chats that have written to the bot. Add yours: `TELEGRAM_CHAT_ID=...`
+4. Run `node server.js --test-telegram` in the StayView folder. It lists the chats that have written to the bot. Anyone can write to it, so check that the name is yours, then add it: `TELEGRAM_CHAT_ID=...`
 5. Run the same command again. A test message should arrive.
 6. Restart StayView.
 
-With an executable, use its name instead of `node server.js`, for example `./stayview-linux --test-telegram`.
+With an executable, use its name instead of `node server.js`, for example `./stayview-linux --test-telegram`, or `.\stayview-win.exe --test-telegram` in a Windows terminal.
 
 Good to know:
 
 - **They aren't instant.** A platform has to update its calendar first, and StayView checks every 2 hours unless you change `POLL_INTERVAL_MINUTES`. Requests through `/book` are sent straight away.
 - **What is sent** — the platform, the dates and the number of nights, plus the property's name if you have more than one. Guest names, contact details and booking references are left out, because the message passes through Telegram.
-- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again at every calendar check until the stay is over.
+- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again every 5 minutes until the stay is over.
 - **Dates you close by hand on Booking.com** can trigger an alert too, because its calendar labels them the same way as a booking.
-- **No alert** for cancellations, changed dates, or bookings that were already there when a calendar was first read.
+- **Cancellations and changed dates** don't have alerts of their own. If a platform gives a booking a new ID when its dates change, it arrives as a new booking.
+- **No alert** for bookings that were already there when a calendar was first read.
 
 > Your `.env` file is listed in `.gitignore` and will never be committed.
 
