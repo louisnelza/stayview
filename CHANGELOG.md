@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Other websites could read StayView** — it told browsers that any website may use it, so a page open on a device on the same network could read bookings and guest details, or delete direct bookings. Now only StayView's own pages can. If you call the API from your own web page at another address, that stops working; scripts and other programs aren't affected
+- **`/debug` showed the private calendar links** — it now shows only which site each one points to. `lastChar` is replaced by `hasStraySpaces`
+- **Limits on `/api/book`** — requests must be JSON of at most 20 KB, with sensible lengths for each field, a guest count within `MAX_GUESTS` and at most 365 nights. One address can send 20 requests an hour. Internal error messages are no longer sent to guests — part of #51
+
 ## [1.5.0] — 2026-12-28
 
 ### Added

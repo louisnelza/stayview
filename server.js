@@ -7,6 +7,7 @@ const { BookingHistory, HistoryFileError } = require("./history.js");
 const { parseSummaryRange, summariseProperty } = require("./summary.js");
 const { fetchUrl } = require("./fetch-url.js");
 const { BookingsFileError, readBookingsFile, writeBookingsFile } = require("./bookings-file.js");
+const { MAX_NIGHTS, RateLimiter, RequestError, parseBookingRequest, readBody, requireJson } = require("./booking-request.js");
 
 // ── Config loading ───────────────────────────────────────────
 // Two config formats are supported intentionally:
@@ -492,15 +493,6 @@ function getPropertyConfig() {
   };
 }
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.on("data", c => body += c);
-    req.on("end", () => resolve(body));
-    req.on("error", reject);
-  });
-}
-
 // Read a file that ships with the app (pages, scripts, styles).
 // A copy next to the script or executable wins, so files can be updated
 // without rebuilding; otherwise the copy bundled inside the pkg executable
@@ -603,11 +595,21 @@ function sendJson(res, status, payload) {
 
 // ─────────────────────────────────────────────────────────────
 
+// Booking requests allowed per address per hour
+const bookingLimiter = new RateLimiter(20, 60 * 60 * 1000);
+
+// Shows where a calendar link points without the private part of it
+function maskUrl(url) {
+  try { return `${new URL(url).origin}/… (${url.length} characters)`; }
+  catch(e) { return `not a valid link (${url.length} characters)`; }
+}
+
 async function handleRequest(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+  // No Access-Control-Allow-Origin header, on purpose: browsers then stop
+  // other websites from reading StayView or deleting bookings. An OPTIONS
+  // request is a browser asking for permission on behalf of such a website.
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (req.method === "OPTIONS") { res.writeHead(405); res.end(); return; }
 
   const pathname = new URL(req.url, "http://localhost").pathname;
 
@@ -681,7 +683,7 @@ async function handleRequest(req, res) {
     loadConfig();
     const icalKeys = Object.entries(process.env)
       .filter(([k]) => k.startsWith("ICAL_"))
-      .map(([k, v]) => ({ key: k, value: v, length: v.length, lastChar: v.charCodeAt(v.length - 1) }));
+      .map(([k, v]) => ({ key: k, value: v && maskUrl(v), hasStraySpaces: v !== v.trim() }));
     const propKeys = Object.keys(process.env).filter(k => k.startsWith("PROPERTY_"));
     const props = getProperties();
     const cacheStatus = Object.entries(serverSourceCache).map(([key, entry]) => ({
@@ -704,7 +706,10 @@ async function handleRequest(req, res) {
     res.end(JSON.stringify({
       icalKeys, propKeys,
       propertiesFound: props.length,
-      properties: props,
+      properties: props.map(p => ({
+        ...p,
+        sources: Object.fromEntries(Object.entries(p.sources).map(([name, url]) => [name, url && maskUrl(url)])),
+      })),
       cacheStatus,
       uncachedSources,
       cacheComplete: uncachedSources.length === 0,
@@ -783,13 +788,13 @@ async function handleRequest(req, res) {
   // ── API: submit booking ───────────────────────────────────────
   if (pathname === "/api/book" && req.method === "POST") {
     try {
-      const body = JSON.parse(await readBody(req));
-      const { name, email, phone, guests, checkin, checkout, message } = body;
-      if (!name || !email || !checkin || !checkout) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Missing required fields" }));
-        return;
+      requireJson(req);
+      if (!bookingLimiter.allow(req.socket.remoteAddress)) {
+        throw new RequestError(429, "Too many booking requests. Please try again in an hour.");
       }
+      const cfg = getPropertyConfig();
+      const { name, email, phone, guests, checkin, checkout, message } =
+        parseBookingRequest(await readBody(req), cfg.max_guests || 10);
       if (!isValidYmd(checkin) || !isValidYmd(checkout)) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Invalid dates" }));
@@ -802,7 +807,7 @@ async function handleRequest(req, res) {
         return;
       }
       const nights = nightsBetween(start, end);
-      const cfg = getPropertyConfig();
+      if (nights > MAX_NIGHTS) throw new RequestError(400, `Stays can be ${MAX_NIGHTS} nights at most`);
       if (checkin < localYmd(new Date())) {
         sendJson(res, 400, { error: "Check-in date is in the past" });
         return;
@@ -832,11 +837,11 @@ async function handleRequest(req, res) {
       const booking = {
         uid: "direct-" + Date.now(),
         source: "direct",
-        name, email, phone: phone || "", guests: guests || 1,
+        name, email, phone, guests,
         checkin, checkout, nights,
         total: cfg.nightly_rate > 0 ? cfg.nightly_rate * nights : null,
         currency: cfg.currency,
-        message: message || "",
+        message,
         status: "pending",
         created: new Date().toISOString(),
       };
@@ -853,8 +858,10 @@ async function handleRequest(req, res) {
         sendJson(res, 503, { error: BOOKINGS_UNREADABLE_FOR_GUEST });
         return;
       }
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: e.message }));
+      if (!(e instanceof RequestError)) throw e;
+      // The rest of a refused request isn't read, so don't reuse the connection
+      res.setHeader("Connection", "close");
+      sendJson(res, e.status, { error: e.message });
     }
     return;
   }
