@@ -1,9 +1,12 @@
 const http = require("http");
-const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
+const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
 const { KnownUidStore } = require("./booking-diff.js");
+const { BookingHistory, HistoryFileError } = require("./history.js");
+const { parseSummaryRange, summariseProperty } = require("./summary.js");
+const { fetchUrl } = require("./fetch-url.js");
+const { BookingsFileError, readBookingsFile, writeBookingsFile } = require("./bookings-file.js");
 
 // ── Config loading ───────────────────────────────────────────
 // Two config formats are supported intentionally:
@@ -77,6 +80,31 @@ function loadConfig() {
   }
 }
 
+// Days between a checkout and the next check-in within which the dashboard
+// reminds the host to check the unit before the arrival. 0 turns these
+// reminders off. Blank or invalid values fall back to the default.
+const DEFAULT_TURNAROUND_GAP_DAYS = 3;
+const MAX_TURNAROUND_GAP_DAYS = 30;
+const warnedGapKeys = new Set();
+function turnaroundGapDays(key) {
+  const raw = (process.env[key] || "").trim();
+  if (raw === "") return DEFAULT_TURNAROUND_GAP_DAYS;
+  if (/^\d+$/.test(raw) && +raw <= MAX_TURNAROUND_GAP_DAYS) return +raw;
+  if (!warnedGapKeys.has(key)) {
+    warnedGapKeys.add(key);
+    console.warn(`[config] ${key}=${raw} is not a whole number from 0 to ${MAX_TURNAROUND_GAP_DAYS}; using ${DEFAULT_TURNAROUND_GAP_DAYS}`);
+  }
+  return DEFAULT_TURNAROUND_GAP_DAYS;
+}
+
+// How often the server re-reads the feeds. 0 = disabled.
+const DEFAULT_POLL_MINUTES = 120;
+function getPollIntervalMs() {
+  const raw = process.env.POLL_INTERVAL_MINUTES;
+  const minutes = raw !== undefined ? parseInt(raw) : DEFAULT_POLL_MINUTES;
+  return minutes > 0 ? minutes * 60 * 1000 : 0;
+}
+
 // Returns array of property objects from config.
 // Supports both legacy single-property format (ICAL_AIRBNB etc.)
 // and new multi-property format (PROPERTY_1_NAME, PROPERTY_1_AIRBNB etc.)
@@ -108,6 +136,7 @@ function getProperties() {
         minNights:   parseInt(process.env[`${prefix}MIN_NIGHTS`]     || "1"),
         maxGuests:   parseInt(process.env[`${prefix}MAX_GUESTS`]     || "10"),
         photoUrl:    process.env[`${prefix}PHOTO_URL`]     || "",
+        turnaroundGapDays: turnaroundGapDays(`${prefix}TURNAROUND_GAP_DAYS`),
         sources: { airbnb, booking, lekkeslaap },
       });
     }
@@ -135,6 +164,7 @@ function getProperties() {
         minNights:   parseInt(process.env.MIN_NIGHTS  || "1"),
         maxGuests:   parseInt(process.env.MAX_GUESTS  || "10"),
         photoUrl:    process.env.PROPERTY_PHOTO_URL   || "",
+        turnaroundGapDays: turnaroundGapDays("TURNAROUND_GAP_DAYS"),
         sources,
       });
     }
@@ -154,7 +184,7 @@ function getSources() {
 // Failed sources serve last known good data instead of an error.
 // Cache is persisted to disk so it survives server restarts.
 let serverSourceCache   = {};     // { "1:airbnb": { result, fetchedAt } }
-let serverLastFetchedAt = null;   // timestamp of last poll attempt
+let serverSourceErrors  = {};     // { "1:airbnb": message } — sources whose last fetch failed
 let serverPollTimer     = null;   // setInterval handle
 
 function getCachePath() {
@@ -196,9 +226,29 @@ function saveDiskCache() {
   }
 }
 
-// Build results array from cache
+// One result per source: the last good copy, marked stale if the latest fetch
+// failed, or an error if the source has never been read successfully.
 function buildCachedResults() {
-  return Object.values(serverSourceCache).map(entry => entry.result);
+  const results = Object.entries(serverSourceCache).map(([key, { result, fetchedAt }]) => (
+    serverSourceErrors[key]
+      ? { ...result, stale: true, staleReason: serverSourceErrors[key], fetchedAt }
+      : result
+  ));
+  for (const property of getProperties()) {
+    for (const [name, url] of Object.entries(property.sources)) {
+      const key = `${property.id}:${name}`;
+      if (!url || serverSourceCache[key] || !serverSourceErrors[key]) continue;
+      results.push({ name, propertyId: property.id, success: false, data: "", error: serverSourceErrors[key] });
+    }
+  }
+  return results;
+}
+
+// When a calendar was last read successfully, or null. A failed attempt
+// doesn't count, so the dashboard can't say "just now" when nothing was read.
+function lastSuccessfulFetch() {
+  const times = Object.values(serverSourceCache).map(entry => entry.fetchedAt.getTime());
+  return times.length ? new Date(Math.max(...times)) : null;
 }
 
 // Load cache from disk on startup
@@ -207,6 +257,29 @@ loadDiskCache();
 // ── New booking detection ────────────────────────────────────
 // Every fresh (non-stale) fetch is diffed against known-uids.json.
 const knownUids = new KnownUidStore(path.join(getBaseDir(), "known-uids.json"));
+
+// Every stay and block seen is kept in bookings-history.json (#86).
+const bookingHistory = new BookingHistory(path.join(getBaseDir(), "bookings-history.json"));
+
+// Direct bookings belong to the first property unless they say otherwise
+function directBookingsOf(property, isFirst, bookings) {
+  return bookings.filter(b => (b.propertyId ? b.propertyId === property.id : isFirst));
+}
+
+function recordDirectBookings() {
+  let direct;
+  try {
+    direct = loadBookings();
+  } catch(e) {
+    if (!(e instanceof BookingsFileError)) throw e;
+    return;   // already logged; unreadable is not the same as cancelled
+  }
+  getProperties().forEach((property, i) => {
+    const bookings = directBookingsOf(property, i === 0, direct)
+      .map(b => ({ uid: b.uid, start: parseYmd(b.checkin), end: parseYmd(b.checkout), isBlocked: false }));
+    bookingHistory.record(property.id, "direct", bookings);
+  });
+}
 
 function detectBookingChanges(property, source, text) {
   const sourceKey = `${property.id}:${source}`;
@@ -217,6 +290,7 @@ function detectBookingChanges(property, source, text) {
     console.warn(`  [diff] ${sourceKey} could not parse feed: ${e.message}`);
     return;
   }
+  bookingHistory.record(property.id, source, bookings);
   const result = knownUids.update(sourceKey, bookings);
   if (result.baseline) {
     console.log(`  [diff] ${sourceKey} baseline set — ${result.next.length} UID${result.next.length !== 1 ? 's' : ''} known`);
@@ -252,26 +326,36 @@ function cacheFreshSource(property, name, text) {
   return result;
 }
 
+// Requests for the same feed while a fetch is under way share that fetch.
+const refreshesInFlight = new Map();
+
+// Fetch one feed and, if it is a real calendar, cache it. Throws when the
+// fetch fails or the response isn't iCal, leaving the cache untouched so
+// the last good copy is kept.
+function refreshSource(property, name, srcUrl) {
+  const key = `${property.id}:${name}`;
+  if (refreshesInFlight.has(key)) return refreshesInFlight.get(key);
+  const pending = (async () => {
+    const text = await fetchUrl(srcUrl);
+    if (!text.includes('BEGIN:VCALENDAR')) throw new Error('The link did not return a calendar');
+    const result = cacheFreshSource(property, name, text);
+    console.log(`  [P${property.id}:${name}] OK (${text.length} chars)`);
+    delete serverSourceErrors[key];
+    return result;
+  })().catch(e => {
+    serverSourceErrors[key] = e.message;
+    throw e;
+  }).finally(() => refreshesInFlight.delete(key));
+  refreshesInFlight.set(key, pending);
+  return pending;
+}
+
 async function fetchPropertySources(property) {
   const entries = Object.entries(property.sources).filter(([, u]) => u);
   return Promise.all(entries.map(async ([name, srcUrl]) => {
     const cacheKey = `${property.id}:${name}`;
     try {
-      const text = await fetchUrl(srcUrl);
-      const hasCalendar = text.includes('BEGIN:VCALENDAR');
-      if (!hasCalendar) {
-        console.log(`  [P${property.id}:${name}] INVALID — no VCALENDAR`);
-        // Don't update cache — keep last known good data
-        const cached = serverSourceCache[cacheKey];
-        if (cached) {
-          console.log(`  [P${property.id}:${name}] Serving cached data from ${cached.fetchedAt.toLocaleTimeString()}`);
-          return { ...cached.result, stale: true };
-        }
-        return { name, propertyId: property.id, success: false, data: '', error: 'No VCALENDAR' };
-      }
-      const result = cacheFreshSource(property, name, text);
-      console.log(`  [P${property.id}:${name}] OK (${text.length} chars)`);
-      return result;
+      return await refreshSource(property, name, srcUrl);
     } catch(e) {
       console.log(`  [P${property.id}:${name}] FAILED: ${e.message}`);
       // Serve last known good data if available
@@ -291,9 +375,9 @@ async function serverFetchAll() {
   if (properties.length === 0) return;
   console.log(`\n[server poll] Fetching ${properties.length} propert${properties.length > 1 ? 'ies' : 'y'}...`);
   try {
+    recordDirectBookings();
     await Promise.all(properties.map(fetchPropertySources));
-    serverLastFetchedAt = new Date();
-    console.log(`[server poll] Done at ${serverLastFetchedAt.toLocaleTimeString()}`);
+    console.log(`[server poll] Done at ${new Date().toLocaleTimeString()}`);
   } catch(e) {
     console.error('[server poll] Unexpected error:', e.message);
   }
@@ -334,10 +418,7 @@ function startCachePrimer() {
     console.log(`[cache] Retrying ${uncached.length} uncached source${uncached.length > 1 ? 's' : ''}...`);
     await Promise.all(uncached.map(async ({ prop, name, url }) => {
       try {
-        const text = await fetchUrl(url);
-        const hasCalendar = text.includes('BEGIN:VCALENDAR');
-        if (!hasCalendar) { console.log(`  [${name}] retry: invalid iCal`); return; }
-        cacheFreshSource(prop, name, text);
+        await refreshSource(prop, name, url);
         console.log(`  [${name}] retry: cached successfully`);
       } catch(e) {
         console.log(`  [${name}] retry: still failing — ${e.message}`);
@@ -347,42 +428,13 @@ function startCachePrimer() {
   console.log('[cache] Cache primer started — will retry uncached sources every 5 minutes');
 }
 
-const HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-  "Accept": "text/calendar, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Cache-Control": "no-cache",
-};
-
-function fetchUrl(targetUrl, redirectCount = 0) {
-  return new Promise((resolve, reject) => {
-    if (redirectCount > 10) return reject(new Error("Too many redirects"));
-    const parsed = new URL(targetUrl);
-    const options = {
-      hostname: parsed.hostname,
-      port: parsed.port || 443,
-      path: parsed.pathname + parsed.search,
-      headers: HEADERS,
-      timeout: 15000,
-    };
-    https.get(options, (res) => {
-      console.log(`  [${parsed.hostname}] HTTP ${res.statusCode}`);
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        // Resolve relative redirects against the current URL (keeps host and port)
-        const location = new URL(res.headers.location, targetUrl).href;
-        res.resume();
-        return fetchUrl(location, redirectCount + 1).then(resolve).catch(reject);
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
-      }
-      let data = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => (data += chunk));
-      res.on("end", () => resolve(data));
-    }).on("error", reject).on("timeout", () => reject(new Error("Request timed out")));
-  });
+// Keep the calendars and the booking history up to date whether or not
+// anyone has the dashboard open. Safe to call again once running.
+function startBackgroundRefresh() {
+  if (getProperties().length === 0) return;
+  const pollIntervalMs = getPollIntervalMs();
+  if (pollIntervalMs > 0 && !serverPollTimer) startServerPolling(pollIntervalMs);
+  startCachePrimer();
 }
 
 // ── Bookings storage ─────────────────────────────────────────
@@ -394,16 +446,26 @@ function getBookingsPath() {
   return path.join(getBaseDir(), "bookings.json");
 }
 
+const BOOKINGS_UNREADABLE_FOR_GUEST =
+  "We can't take bookings right now. Please try again later.";
+function bookingsUnreadableForHost(e) {
+  return `bookings.json has a problem, so direct bookings are paused: ${e.message}. Fix or restore the file, then click Refresh. StayView has not changed it.`;
+}
+
+// Throws BookingsFileError if the file can't be used (see bookings-file.js)
 function loadBookings() {
   try {
-    const p = getBookingsPath();
-    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch(e) {}
-  return [];
+    return readBookingsFile(getBookingsPath());
+  } catch(e) {
+    if (e instanceof BookingsFileError) {
+      console.error(`[bookings] ${getBookingsPath()}: ${e.message}. Direct bookings are paused until it is fixed; the file has not been changed.`);
+    }
+    throw e;
+  }
 }
 
 function saveBookings(bookings) {
-  fs.writeFileSync(getBookingsPath(), JSON.stringify(bookings, null, 2));
+  writeBookingsFile(getBookingsPath(), bookings);
 }
 
 // Details of the property the booking page sells. The page handles one
@@ -428,23 +490,6 @@ function getPropertyConfig() {
     max_guests:   Math.max(1, Math.floor(number(setting("MAX_GUESTS", "MAX_GUESTS"), 10))),
     photo_url:    setting("PHOTO_URL", "PROPERTY_PHOTO_URL"),
   };
-}
-
-function parseIcalDates(text) {
-  const blocked = [];
-  const events = text.split("BEGIN:VEVENT");
-  events.shift();
-  for (const ev of events) {
-    const get = k => { const m = ev.match(new RegExp(k + "[^:]*:([^\r\n]+)")); return m ? m[1].trim() : ""; };
-    const dtstart = get("DTSTART"), dtend = get("DTEND");
-    if (!dtstart || !dtend) continue;
-    const start = parseDate(dtstart), end = parseDate(dtend);
-    if (isNaN(start) || isNaN(end)) continue;
-    for (let d = new Date(start); d < end; d.setDate(d.getDate()+1)) {
-      blocked.push(localYmd(d));
-    }
-  }
-  return blocked;
 }
 
 function readBody(req) {
@@ -474,30 +519,81 @@ function sendAppFile(res, relPath, contentType, notFoundMessage) {
   res.end(body);
 }
 
-// Every night that is already taken, as a Set of YYYY-MM-DD strings:
-// nights blocked on the platform iCal feeds plus direct bookings.
-async function getBlockedDates() {
-  const blockedDates = new Set();
-  // Platform iCal blocked dates
-  await Promise.all(Object.values(getSources()).filter(Boolean).map(async srcUrl => {
-    try {
-      const text = await fetchUrl(srcUrl);
-      parseIcalDates(text).forEach(d => blockedDates.add(d));
-    } catch(e) {}
+// ── Availability for the booking page ────────────────────────
+// The page loads availability from the feed cache when it is recent, so
+// opening /book doesn't hit every platform each time.
+const AVAILABILITY_CACHE_MS = 10 * 60 * 1000;
+// A booking re-reads every feed. If a platform can't be reached, its cached
+// copy is trusted only if it is this recent; otherwise the booking is
+// refused rather than treating that platform's nights as free.
+const BOOKING_FALLBACK_MAX_AGE_MS = 60 * 60 * 1000;
+
+// Nights taken on the platform feeds of the booking page's property, as a
+// Set of YYYY-MM-DD strings. Every event blocks its nights, including ones
+// a platform marks as blocked rather than booked.
+//   reuseIfNewerThanMs — use a cached feed this recent without refetching
+//   fallbackMaxAgeMs   — if a fetch fails, accept a cached copy this recent
+// `unreadable` lists the feeds that could not be read or trusted, so the
+// caller can tell the result is incomplete.
+async function getPlatformTakenNights({ reuseIfNewerThanMs, fallbackMaxAgeMs }) {
+  const nights = new Set();
+  const unreadable = [];
+  const property = getProperties()[0];
+  if (!property) return { nights, unreadable };
+
+  await Promise.all(Object.entries(property.sources).filter(([, url]) => url).map(async ([name, url]) => {
+    const cached = serverSourceCache[`${property.id}:${name}`];
+    const ageMs = cached ? Date.now() - cached.fetchedAt : Infinity;
+    let text = null;
+    if (cached && ageMs <= reuseIfNewerThanMs) {
+      text = cached.result.data;
+    } else {
+      try {
+        text = (await refreshSource(property, name, url)).data;
+      } catch(e) {
+        console.log(`  [P${property.id}:${name}] availability check FAILED: ${e.message}`);
+        if (cached && ageMs <= fallbackMaxAgeMs) {
+          console.log(`  [P${property.id}:${name}] using cached copy from ${Math.round(ageMs / 60000)} min ago`);
+          text = cached.result.data;
+        }
+      }
+    }
+    if (text === null) { unreadable.push(name); return; }
+    takenNights(parseIcal(text, name, property.id)).forEach(d => nights.add(d));
   }));
-  addDirectBookingNights(blockedDates);
-  return blockedDates;
+  return { nights, unreadable };
 }
 
 // Synchronous on purpose — /api/book calls it immediately before saving,
 // with no await in between, so two requests can't both pass the check.
-function addDirectBookingNights(blockedDates) {
-  loadBookings().forEach(b => {
-    const d = parseYmd(b.checkin);
-    const end = parseYmd(b.checkout);
-    while (d < end) { blockedDates.add(localYmd(d)); d.setDate(d.getDate()+1); }
-  });
-  return blockedDates;
+function addDirectBookingNights(takenNights) {
+  loadBookings().forEach(b => datesInRange(b.checkin, b.checkout).forEach(d => takenNights.add(d)));
+  return takenNights;
+}
+
+// ── Summary for scripts and AI agents ────────────────────────
+// Answers from the feed cache only, so a request never makes StayView
+// contact the platforms. A feed not refreshed for two polls is stale.
+const SUMMARY_STALE_AFTER_POLLS = 2;
+
+function buildSummary({ from, to }) {
+  const properties = getProperties();
+  let direct = null;
+  try {
+    direct = loadBookings();
+  } catch(e) {
+    if (!(e instanceof BookingsFileError)) throw e;
+  }
+  const staleAfterMs = (getPollIntervalMs() || DEFAULT_POLL_MINUTES * 60 * 1000) * SUMMARY_STALE_AFTER_POLLS;
+  const summaries = properties.map((property, i) => summariseProperty({
+    property, from, to, staleAfterMs,
+    feeds: Object.entries(property.sources).filter(([, url]) => url).map(([platform]) => {
+      const cached = serverSourceCache[`${property.id}:${platform}`];
+      return { platform, text: cached ? cached.result.data : null, fetchedAt: cached ? cached.fetchedAt : null };
+    }),
+    directBookings: direct && directBookingsOf(property, i === 0, direct),
+  }));
+  return { from, to, complete: summaries.every(p => p.complete), properties: summaries };
 }
 
 function sendJson(res, status, payload) {
@@ -507,7 +603,7 @@ function sendJson(res, status, payload) {
 
 // ─────────────────────────────────────────────────────────────
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -519,11 +615,11 @@ const server = http.createServer(async (req, res) => {
     loadConfig();
     const sources = getSources();
     const hasLiveData = getProperties().length > 0;
-    // Parse poll interval from config — default 2 hours, 0 = disabled
-    const rawInterval = process.env.POLL_INTERVAL_MINUTES;
-    const pollMinutes = rawInterval !== undefined ? parseInt(rawInterval) : 120;
-    const pollIntervalMs = pollMinutes > 0 ? pollMinutes * 60 * 1000 : 0;
-    const properties = getProperties().map(p => ({ id: p.id, name: p.name, location: p.location }));
+    const pollIntervalMs = getPollIntervalMs();
+    const properties = getProperties().map(p => ({
+      id: p.id, name: p.name, location: p.location, turnaroundGapDays: p.turnaroundGapDays,
+      platforms: Object.keys(p.sources).filter(k => p.sources[k]),
+    }));
     // Collect all active platform names across all properties
     const activePlatforms = [...new Set(
       getProperties().flatMap(p => Object.entries(p.sources)
@@ -531,12 +627,8 @@ const server = http.createServer(async (req, res) => {
         .map(([k]) => k)
       )
     )];
-    // Start server-side polling if not already running
-    if (pollIntervalMs > 0 && hasLiveData && !serverPollTimer) {
-      startServerPolling(pollIntervalMs);
-    }
-    // Start cache primer — retries any uncached sources every 5 minutes
-    if (hasLiveData) startCachePrimer();
+    // Polling starts with the server; this covers feeds added since then
+    startBackgroundRefresh();
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ hasLiveData, pollIntervalMs, properties, activePlatforms }));
     return;
@@ -551,9 +643,9 @@ const server = http.createServer(async (req, res) => {
       // Force — fetch fresh then return updated cache
       console.log("\nFetching calendars (force refresh)...");
       try {
+        recordDirectBookings();
         const properties = getProperties();
         await Promise.all(properties.map(fetchPropertySources));
-        serverLastFetchedAt = new Date();
       } catch(e) {
         console.error('[calendars] Force refresh error:', e.message);
       }
@@ -575,7 +667,6 @@ const server = http.createServer(async (req, res) => {
     try {
       const properties = getProperties();
       await Promise.all(properties.map(fetchPropertySources));
-      serverLastFetchedAt = new Date();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(buildCachedResults()));
     } catch (e) {
@@ -625,7 +716,7 @@ const server = http.createServer(async (req, res) => {
   // ── Last updated timestamp ────────────────────────────────────
   if (pathname === "/last-updated") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ lastFetchedAt: serverLastFetchedAt }));
+    res.end(JSON.stringify({ lastFetchedAt: lastSuccessfulFetch() }));
     return;
   }
 
@@ -648,7 +739,44 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === "/api/availability") {
-    sendJson(res, 200, { blocked: [...await getBlockedDates()] });
+    const { nights, unreadable } = await getPlatformTakenNights({
+      reuseIfNewerThanMs: AVAILABILITY_CACHE_MS,
+      fallbackMaxAgeMs: Infinity,   // an old copy still shows nights that were taken
+    });
+    // complete: false means a platform has never been read, so some taken
+    // nights may be missing. /api/book re-checks before accepting anything.
+    // If bookings.json can't be read, show what the platforms say and mark
+    // the result incomplete; /api/book refuses bookings until it is fixed.
+    let directReadable = true;
+    try {
+      addDirectBookingNights(nights);
+    } catch(e) {
+      if (!(e instanceof BookingsFileError)) throw e;
+      directReadable = false;
+    }
+    sendJson(res, 200, { blocked: [...nights], complete: unreadable.length === 0 && directReadable });
+    return;
+  }
+
+  // ── API: stays, open nights, gaps and turnovers ───────────────
+  if (pathname === "/api/summary") {
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Only GET is supported" }); return; }
+    const params = new URL(req.url, "http://localhost").searchParams;
+    const range = parseSummaryRange(params.get("from"), params.get("to"));
+    if (range.error) { sendJson(res, 400, { error: range.error }); return; }
+    sendJson(res, 200, buildSummary(range));
+    return;
+  }
+
+  // ── API: every stay and block seen so far ─────────────────────
+  if (pathname === "/api/history") {
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Only GET is supported" }); return; }
+    try {
+      sendJson(res, 200, bookingHistory.list());
+    } catch(e) {
+      if (!(e instanceof HistoryFileError)) throw e;
+      sendJson(res, 500, { error: "bookings-history.json could not be read, so past stays are not being recorded. Fix or restore the file; StayView has not changed it." });
+    }
     return;
   }
 
@@ -686,13 +814,20 @@ const server = http.createServer(async (req, res) => {
       // Refuse nights that are already taken. The page only offers free
       // dates, but its view can be stale (two guests booking at once) and
       // the endpoint can be called directly. Platform feeds are fetched
-      // first; direct bookings are re-read right before saving.
-      const taken = addDirectBookingNights(await getBlockedDates());
-      for (const d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-        if (taken.has(localYmd(d))) {
-          sendJson(res, 409, { error: "Sorry, those dates have just been taken. Please choose different dates." });
-          return;
-        }
+      // fresh first; direct bookings are re-read right before saving.
+      const { nights: platformNights, unreadable } = await getPlatformTakenNights({
+        reuseIfNewerThanMs: 0,
+        fallbackMaxAgeMs: BOOKING_FALLBACK_MAX_AGE_MS,
+      });
+      if (unreadable.length > 0) {
+        console.warn(`  [direct booking] Refused ${checkin} to ${checkout} — could not check ${unreadable.join(", ")}`);
+        sendJson(res, 503, { error: "We can't confirm availability right now. Please try again in a few minutes." });
+        return;
+      }
+      const taken = addDirectBookingNights(platformNights);
+      if (datesInRange(checkin, checkout).some(d => taken.has(d))) {
+        sendJson(res, 409, { error: "Sorry, those dates have just been taken. Please choose different dates." });
+        return;
       }
       const booking = {
         uid: "direct-" + Date.now(),
@@ -708,10 +843,16 @@ const server = http.createServer(async (req, res) => {
       const bookings = loadBookings();
       bookings.push(booking);
       saveBookings(bookings);
+      recordDirectBookings();
       console.log(`  [direct booking] ${name} — ${checkin} to ${checkout} (${nights} nights)`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ success: true, booking }));
     } catch(e) {
+      if (e instanceof BookingsFileError) {
+        console.warn(`  [direct booking] Refused — bookings.json could not be read`);
+        sendJson(res, 503, { error: BOOKINGS_UNREADABLE_FOR_GUEST });
+        return;
+      }
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: e.message }));
     }
@@ -720,15 +861,26 @@ const server = http.createServer(async (req, res) => {
 
   // ── API: list direct bookings (for dashboard) ─────────────────
   if (pathname === "/api/bookings") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(loadBookings()));
+    try {
+      sendJson(res, 200, loadBookings());
+    } catch(e) {
+      if (!(e instanceof BookingsFileError)) throw e;
+      sendJson(res, 500, { error: bookingsUnreadableForHost(e) });
+    }
     return;
   }
 
   // ── API: delete a direct booking ──────────────────────────────
   if (pathname.startsWith("/api/bookings/") && req.method === "DELETE") {
     const uid = decodeURIComponent(pathname.replace("/api/bookings/", ""));
-    const bookings = loadBookings();
+    let bookings;
+    try {
+      bookings = loadBookings();
+    } catch(e) {
+      if (!(e instanceof BookingsFileError)) throw e;
+      sendJson(res, 500, { error: bookingsUnreadableForHost(e) });
+      return;
+    }
     const idx = bookings.findIndex(b => b.uid === uid);
     if (idx === -1) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -737,6 +889,7 @@ const server = http.createServer(async (req, res) => {
     }
     const deleted = bookings.splice(idx, 1)[0];
     saveBookings(bookings);
+    recordDirectBookings();
     console.log(`  [direct booking] Deleted: ${deleted.name} — ${deleted.checkin} to ${deleted.checkout}`);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ success: true, deleted }));
@@ -754,6 +907,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   res.writeHead(404); res.end("Not found");
+}
+
+// A bug in one request must not take the whole server down. Without this,
+// an error thrown inside handleRequest becomes an unhandled promise
+// rejection, which stops the Node process.
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(err => {
+    console.error("[error] %s %s failed:", req.method, req.url, err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: "Something went wrong. Please try again." });
+    } else {
+      res.destroy();
+    }
+  });
 });
 
 const PORT = 3456;
@@ -769,4 +936,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`\nStayView running!`);
   console.log(`  Local:   http://localhost:${PORT}`);
   console.log(`  Network: http://${localIp}:${PORT}\n`);
+  startBackgroundRefresh();
 });

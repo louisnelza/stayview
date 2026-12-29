@@ -3,6 +3,9 @@
 // Depends on: js/shared.js (loaded first via <script> tag)
 
 let allBookings   = [];
+let cancelledStays = [];   // from the history; only listed on the History page
+let historySince  = null;  // local midnight of the day the history starts, or null
+let historyError  = '';    // why the history could not be loaded
 let currentFilter = 'all';
 let currentView   = 'upcoming';
 let calYear  = new Date().getFullYear();
@@ -13,17 +16,108 @@ let properties       = [];   // array of { id, name, location } from /config
 let currentProperty  = 'all'; // 'all' or property id (number)
 
 // ── Turnaround state ──────────────────────────────────────────
-let turnaroundDays   = new Map(); // Map of dateStr -> { type, propertyId }
+let turnaroundDays   = new Map(); // Map of propertyId -> Map of dateStr -> { type, propertyId }
+
+// ── Direct bookings blocked on the platforms? (#77) ───────────
+let blockChecks = new Map(); // direct booking -> result of checkDirectBookingsBlocked
+let unreadSources = new Set(); // "propertyId:platform" of calendars that have never been read
+
+// Platforms configured for a property, from /config. Demo properties have no
+// config, so use the platforms that appear in their bookings. A calendar that
+// has never been read can't show whether nights are blocked, so it is left out.
+function platformsFor(propertyId) {
+  const p = properties.find(x => x.id === propertyId);
+  if (p && Array.isArray(p.platforms)) return p.platforms.filter(name => !unreadSources.has(`${propertyId}:${name}`));
+  return [...new Set(allBookings.filter(b => b.propertyId === propertyId && b.source !== 'direct').map(b => b.source))].sort();
+}
+
+function refreshBlockChecks() {
+  blockChecks = new Map(checkDirectBookingsBlocked(allBookings, platformsFor).map(c => [c.booking, c]));
+}
+
+// "Airbnb", "Airbnb and Lekkeslaap", "Airbnb, Booking.com and Lekkeslaap"
+function platformNames(list) {
+  const names = list.map(p => SOURCE_LABELS[p] || p);
+  return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+}
+
+// " (Fri 13 Nov)" when only some of the booking's remaining nights are affected
+function someNights(dates, check) {
+  const remaining = datesInRange(check.booking.start, check.booking.end).filter(d => d >= localYmd(today())).length;
+  return dates.length < remaining ? ` (${dates.map(d => fmtDay(parseYmd(d))).join(', ')})` : '';
+}
+
+// One line per problem: platforms still to block, and platforms with their own booking
+function blockCheckProblems(check) {
+  const lines = [];
+  for (const [p, dates] of Object.entries(check.conflicts)) {
+    lines.push({ conflict: true, text: `${SOURCE_LABELS[p] || p} has its own booking on ${dates.length === 1 ? 'this night' : 'these nights'}${someNights(dates, check)} — possible double booking` });
+  }
+  // Group platforms missing the same nights into one line
+  const byNights = new Map();
+  for (const [p, dates] of Object.entries(check.missing)) {
+    const key = dates.join(',');
+    if (!byNights.has(key)) byNights.set(key, { dates, platforms: [] });
+    byNights.get(key).platforms.push(p);
+  }
+  for (const { dates, platforms } of byNights.values()) {
+    lines.push({ conflict: false, text: `Not yet blocked on ${platformNames(platforms)}${someNights(dates, check)}` });
+  }
+  return lines;
+}
+
+function renderBlockCheckNotice() {
+  const area = document.getElementById('block-check-area');
+  const visible = new Set(visibleBookings());
+  const flagged = [...blockChecks.values()]
+    .filter(c => visible.has(c.booking) && (Object.keys(c.missing).length || Object.keys(c.conflicts).length))
+    .sort((a, b) => a.booking.start - b.booking.start);
+  if (flagged.length === 0) { area.innerHTML = ''; return; }
+  const anyConflict = flagged.some(c => Object.keys(c.conflicts).length);
+  const skipsBooking = flagged.some(c => platformsFor(c.booking.propertyId).includes('booking'));
+  const items = flagged.map(c => {
+    const b = c.booking;
+    const where = currentProperty === 'all' && properties.length > 1 ? ` · ${escHtml(propertyName(b.propertyId))}` : '';
+    const lines = blockCheckProblems(c).map(l => `<span class="${l.conflict ? 'is-conflict' : ''}">${escHtml(l.text)}</span>`).join('<br>');
+    return `<li><strong>${escHtml(b.summary || 'Direct booking')}</strong> · ${fmtDay(b.start)} → ${fmtDay(b.end)}${where}<br>${lines}</li>`;
+  }).join('');
+  area.innerHTML = `
+    <div class="error-box notice-box${anyConflict ? ' has-conflict' : ''}" role="status">
+      ${icon('alert')}
+      <div class="error-title">${flagged.length === 1 ? 'A direct booking needs' : `${flagged.length} direct bookings need`} blocking on the platforms</div>
+      <ul>${items}</ul>
+      <p>Block the nights on one platform; the others pick it up when they sync. This updates when StayView next reads the calendars.${skipsBooking ? ' Booking.com can’t be checked — its calendar doesn’t list dates it closed through a sync.' : ''}</p>
+    </div>`;
+}
+
+// Gap threshold per property comes from /config; demo properties use the default
+function refreshTurnarounds() {
+  turnaroundDays = findTurnarounds(allBookings, id => {
+    const days = (properties.find(p => p.id === id) || {}).turnaroundGapDays;
+    return Number.isInteger(days) && days >= 0 ? days : TURNAROUND_GAP_DAYS;
+  });
+}
 
 // ── Auto-refresh ──────────────────────────────────────────────
 let pollInterval    = null;   // setInterval handle
 let pollMs          = 0;      // 0 = disabled
+let configuredPollMs = 0;     // from /config; used whenever Live is showing
 let lastLoadedAt    = null;   // Date of last successful fetch
 let stalenessTimer  = null;   // setInterval for "X min ago" display
 
 // ── Data loading ──────────────────────────────────────────────
 
+// Goes up each time Live or Demo is chosen, so a load that finishes after
+// the switch can tell that its result is no longer wanted.
+let modeChanges = 0;
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  return { ok: res.ok, data: await res.json() };
+}
+
 async function loadAll(force = false) {
+  const startedIn = modeChanges;
   const btn = document.getElementById('refresh-btn');
   btn.disabled = true;
   btn.classList.add('is-loading');
@@ -32,88 +126,20 @@ async function loadAll(force = false) {
   document.getElementById('error-area').innerHTML = '';
 
   try {
-    const url = force ? '/calendars?force=1' : '/calendars';
-    const res = await fetch(`${window.location.origin}${url}`);
-    if (!res.ok) throw new Error('Server returned ' + res.status);
-    const results = await res.json();
-    allBookings = [];
-    const warnings = [];
-
-    // localStorage tracking to detect silently empty responses
-    let prevCounts = {};
-    try { prevCounts = JSON.parse(localStorage.getItem('stayview_counts') || '{}'); } catch(e) {}
-    const newCounts = {};
-
-    for (const r of results) {
-      // Stale cache — source failed but serving last known good data
-      if (r.stale) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: using cached data — ${r.staleReason || 'platform temporarily unavailable'}`);
-      }
-      if (!r.success) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: ${r.error || 'fetch failed'}`);
-        continue;
-      }
-      if (!r.data || !r.data.includes('BEGIN:VCALENDAR')) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: response was not a valid iCal feed`);
-        continue;
-      }
-      const parsed = parseIcal(r.data, r.name, r.propertyId || 1);
-      newCounts[r.name] = parsed.length;
-      if (parsed.length === 0 && prevCounts[r.name] > 0) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: previously had ${prevCounts[r.name]} booking(s) but now returns empty — possible broken sync or expired iCal URL`);
-      } else if (parsed.length === 0 && !r.data.includes('BEGIN:VEVENT')) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: calendar connected but contains no events`);
-      }
-      allBookings.push(...parsed);
-    }
-
-    // Save non-zero counts for next comparison
-    const updatedCounts = { ...prevCounts };
-    for (const [name, count] of Object.entries(newCounts)) {
-      if (count > 0) updatedCounts[name] = count;
-    }
-    try { localStorage.setItem('stayview_counts', JSON.stringify(updatedCounts)); } catch(e) {}
-
-    // Load direct bookings from server
-    try {
-      const directRes  = await fetch('/api/bookings');
-      const directData = await directRes.json();
-      directData.forEach(b => {
-        allBookings.push({
-          uid:       b.uid,
-          source:    'direct',
-          summary:   b.name,
-          start:     parseYmd(b.checkin),
-          end:       parseYmd(b.checkout),
-          nights:    b.nights,
-          isBlocked: false,
-          details:   null,
-          propertyId: b.propertyId || 1,
-          status:    b.status,
-          email:     b.email,
-          phone:     b.phone,
-        });
-      });
-    } catch(e) { console.warn('Could not load direct bookings:', e); }
-
-    allBookings.sort((a, b) => a.start - b.start);
-    turnaroundDays = findTurnarounds(allBookings);
-
-    if (warnings.length) {
-      document.getElementById('error-area').innerHTML =
-        `<div class="error-box">${icon('alert')}<div class="error-title">Some calendars had issues</div><ul>${warnings.map(w => `<li>${w}</li>`).join('')}</ul></div>`;
-    }
-    lastLoadedAt = new Date();
-    // Sync with server's actual fetch time if available
-    try {
-      const tsRes = await fetch('/last-updated');
-      const tsData = await tsRes.json();
-      if (tsData.lastFetchedAt) lastLoadedAt = new Date(tsData.lastFetchedAt);
-    } catch(e) {}
-    updateLastUpdatedLabel();
-    startStalenessTimer();
-    renderAll();
+    // Fetch everything first and change nothing on the page until it is all in
+    const calendars = await fetchJson(force ? '/calendars?force=1' : '/calendars');
+    if (!calendars.ok) throw new Error('Calendars could not be loaded');
+    const optional = (url, what) => fetchJson(url).catch(e => { console.warn(`Could not load ${what}:`, e); return null; });
+    const [direct, history, updated] = await Promise.all([
+      optional('/api/bookings', 'direct bookings'),
+      optional('/api/history', 'booking history'),
+      optional('/last-updated', 'last update time'),
+    ]);
+    if (startedIn !== modeChanges) return;
+    showLoaded(calendars.data, direct, history, updated);
   } catch(e) {
+    if (startedIn !== modeChanges) return;
+    console.error('[StayView] Load failed:', e);
     document.getElementById('bookings-area').innerHTML = '';
     document.getElementById('error-area').innerHTML = `
       <div class="error-box">
@@ -122,8 +148,131 @@ async function loadAll(force = false) {
       </div>`;
     document.getElementById('hero-brief').textContent = 'Calendars could not be loaded.';
   }
+  loadingDone();
+}
+
+function loadingDone() {
+  const btn = document.getElementById('refresh-btn');
   btn.disabled = false;
   btn.classList.remove('is-loading');
+}
+
+// The Refresh button. In Demo it rebuilds the sample data, unless calendar
+// links have been added since the page opened: then it goes Live.
+async function refresh() {
+  if (currentMode !== 'demo') return loadAll(true);
+  const startedIn = modeChanges;
+  try {
+    const { ok, data } = await fetchJson('/config');
+    if (startedIn !== modeChanges) return;
+    if (ok && data.hasLiveData && !hasLiveData) {
+      applyConfig(data);
+      return setMode('live', true);
+    }
+  } catch(e) { console.warn('Could not check for calendar links:', e); }
+  if (startedIn === modeChanges) setMode('demo');
+}
+
+// One line for the warning box about a calendar that could not be read
+function sourceWarning(r) {
+  const name  = escHtml(SOURCE_LABELS[r.name] || r.name);
+  const where = properties.length > 1 && propertyName(r.propertyId) ? ` (${escHtml(propertyName(r.propertyId))})` : '';
+  if (r.success && r.stale) {
+    const at = r.fetchedAt ? new Date(r.fetchedAt) : null;
+    const when = at ? ` from ${fmtDay(at)}, ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '';
+    return `<strong>${name}</strong>${where}: could not be read, so this is the last copy${when}. New bookings may be missing. (${escHtml(r.staleReason || 'platform temporarily unavailable')})`;
+  }
+  return `<strong>${name}</strong>${where}: could not be read, so its bookings are missing. Check the calendar link. (${escHtml(r.error || 'fetch failed')})`;
+}
+
+function showLoaded(results, direct, history, updated) {
+  allBookings = [];
+  unreadSources = new Set();
+  const warnings = [];
+
+  for (const r of results) {
+    if (!r.success || r.stale) warnings.push(sourceWarning(r));
+    if (!r.success) {
+      unreadSources.add(`${r.propertyId}:${r.name}`);
+      continue;
+    }
+    // A well-formed calendar with no events is normal — the platform
+    // simply has no bookings or blocked dates right now — so it is not
+    // reported.
+    allBookings.push(...parseIcal(r.data, r.name, r.propertyId || 1));
+  }
+
+  // No longer used — clear what older versions saved in this browser
+  try { localStorage.removeItem('stayview_counts'); } catch(e) {}
+
+  // Direct bookings
+  if (direct && !direct.ok) {
+    warnings.push(`<strong>Direct bookings</strong>: ${escHtml(direct.data.error || 'could not be loaded')}`);
+  } else if (direct) {
+    direct.data.forEach(b => {
+      const start = parseYmd(b.checkin), end = parseYmd(b.checkout);
+      allBookings.push({
+        uid:       b.uid,
+        source:    'direct',
+        summary:   b.name,
+        start, end,
+        nights:    nightsBetween(start, end),
+        isBlocked: false,
+        details:   null,
+        propertyId: b.propertyId || 1,
+        status:    b.status,
+        email:     b.email,
+        phone:     b.phone,
+      });
+    });
+  }
+
+  // Stays the platforms have dropped from their feeds (#86)
+  resetHistory();
+  if (history && !history.ok) {
+    historyError = history.data.error || 'The booking history could not be loaded.';
+    warnings.push(`<strong>Booking history</strong>: ${escHtml(historyError)}`);
+  } else if (history) {
+    addHistory(history.data);
+  }
+
+  allBookings.sort((a, b) => a.start - b.start);
+  refreshTurnarounds();
+
+  if (warnings.length) {
+    document.getElementById('error-area').innerHTML =
+      `<div class="error-box">${icon('alert')}<div class="error-title">Some bookings may be missing or out of date</div><ul>${warnings.map(w => `<li>${w}</li>`).join('')}</ul></div>`;
+  }
+  // When the server last read a calendar, which is not when this page asked
+  lastLoadedAt = updated && updated.ok && updated.data.lastFetchedAt ? new Date(updated.data.lastFetchedAt) : null;
+  updateLastUpdatedLabel();
+  startStalenessTimer();
+  renderAll();
+}
+
+function resetHistory() {
+  cancelledStays = [];
+  historySince = null;
+  historyError = '';
+}
+
+// Add past stays and blocks that are no longer in any feed. Anything still
+// in a feed is already loaded, with more detail than the history keeps.
+function addHistory({ since, bookings }) {
+  historySince = since ? parseYmd(localYmd(new Date(since))) : null;
+  const sameStay = (propertyId, source, start, end) => `${propertyId}:${source}:${start}:${end}`;
+  const loaded = new Set(allBookings.map(b => sameStay(b.propertyId, b.source, localYmd(b.start), localYmd(b.end))));
+  for (const r of bookings) {
+    if (r.status === 'booked') continue;
+    const entry = {
+      uid: null, source: r.source,
+      summary: r.isBlocked ? 'Blocked' : `${SOURCE_LABELS[r.source] || r.source} Guest`,
+      start: parseYmd(r.checkin), end: parseYmd(r.checkout), nights: r.nights,
+      isBlocked: r.isBlocked, details: null, propertyId: r.propertyId, fromHistory: true,
+    };
+    if (r.status === 'cancelled') cancelledStays.push(entry);
+    else if (!loaded.has(sameStay(r.propertyId, r.source, r.checkin, r.checkout))) allBookings.push(entry);
+  }
 }
 
 // ── Small helpers ─────────────────────────────────────────────
@@ -236,9 +385,10 @@ function updateStats() {
   }
   const occ = Math.round((bookedNights / 30) * 100);
 
-  setNumber(document.getElementById('s-total'), real.length);
+  setNumber(document.getElementById('s-total'), real.filter(b => !b.fromHistory).length);
   setNumber(document.getElementById('s-active'), active);
   setNumber(document.getElementById('s-upcoming'), up30);
+  setNumber(document.getElementById('s-turn'), countTurnaroundsInMonth(turnaroundDays, now.getFullYear(), now.getMonth(), currentProperty));
   setNumber(document.getElementById('s-occ'), occ);
   document.getElementById('s-occ-sub').textContent = bookedNights + ' of 30 nights booked';
   document.getElementById('night-strip').innerHTML = strip;
@@ -294,10 +444,13 @@ function setProperty(id, el) {
 }
 
 function renderAll() {
+  refreshBlockChecks();
+  renderBlockCheckNotice();
   updateStats();
   renderTimeline();
   renderBookings();
   renderCalendar();
+  renderHistory();
 }
 
 // ── Filters & view ────────────────────────────────────────────
@@ -399,7 +552,6 @@ function renderTimeline() {
         clipL && 'clip-l', clipR && 'clip-r',
         e - s < 2 && 'short',
         b.isBlocked && 'is-blocked',
-        b.provisional && 'is-provisional',
         b.end < now && 'is-past',
       ].filter(Boolean).join(' ');
       const label = b.isBlocked ? 'Blocked' : (b.summary || 'Guest');
@@ -483,6 +635,9 @@ function renderBookings() {
       if (b.isBlocked) return false;
       return b.end >= now;
     }
+    // Stays only the history still has are on the History page, unless the
+    // guest leaves today
+    if (b.fromHistory && b.end < now) return false;
     return true;
   });
 
@@ -527,9 +682,9 @@ function renderBookings() {
       lastStatus = status;
     }
     // Show turnaround banners based on booking status and turnaround map
-    if (!b.isBlocked && turnaroundDays instanceof Map) {
-      const checkoutEntry = turnaroundDays.get(localYmd(b.end));
-      const checkinEntry  = turnaroundDays.get(localYmd(b.start));
+    if (!b.isBlocked) {
+      const checkoutEntry = turnaroundOn(turnaroundDays, b.propertyId, localYmd(b.end));
+      const checkinEntry  = turnaroundOn(turnaroundDays, b.propertyId, localYmd(b.start));
       // Before checkout card — unit needs cleaning
       if (status === 'checking-out' && checkoutEntry) {
         html += checkoutEntry.type === 'swap'
@@ -541,6 +696,14 @@ function renderBookings() {
         html += `<div class="turnaround-banner">${icon('arrive')}New guest arriving — confirm the unit is serviced and ready</div>`;
       }
     }
+    // Direct booking not blocked on every platform yet (#77)
+    const blockCheck = isDirect ? blockChecks.get(b) : null;
+    if (blockCheck) {
+      for (const line of blockCheckProblems(blockCheck)) {
+        html += `<div class="turnaround-banner block-banner${line.conflict ? ' is-conflict' : ''}">${icon('alert')}${escHtml(line.text)}</div>`;
+      }
+    }
+    const blockedEverywhere = blockCheck && blockCheck.checked.length > 0 && blockCheckProblems(blockCheck).length === 0;
 
     // In 'all' view, show a single "Blocked dates" label before the first blocked entry
     if (b.isBlocked && currentView === 'all' && !blockedSectionShown) {
@@ -572,7 +735,7 @@ function renderBookings() {
           <div class="badge-row">
             <span class="badge badge-src">${escHtml(srcLabel)}</span>
             ${b.isBlocked ? '' : `<span class="badge badge-${status}">${statusLabel(b, status)}</span>`}
-            ${b.provisional ? '<span class="badge badge-provisional">Provisional</span>' : ''}
+            ${blockedEverywhere ? `<span class="badge badge-blocked-ok">Blocked on ${escHtml(platformNames(blockCheck.checked))}</span>` : ''}
             ${propName ? `<span class="badge badge-property">${escHtml(propName)}</span>` : ''}
           </div>
           ${extraDetails}
@@ -582,7 +745,7 @@ function renderBookings() {
             <div class="nights-num">${b.nights}</div>
             <div class="nights-lbl">${b.nights === 1 ? 'night' : 'nights'}</div>
           </div>
-          ${isDirect ? `<button class="delete-btn" data-delete="${keyOf.get(b)}" title="Delete booking" aria-label="Delete booking for ${escHtml(name)}">${icon('trash')}</button>` : ''}
+          ${isDirect && !b.fromHistory ? `<button class="delete-btn" data-delete="${keyOf.get(b)}" title="Delete booking" aria-label="Delete booking for ${escHtml(name)}">${icon('trash')}</button>` : ''}
         </div>
       </article>`;
   }
@@ -591,6 +754,37 @@ function renderBookings() {
 }
 
 // ── Calendar ──────────────────────────────────────────────────
+
+// The coloured part of one property's night (see calendarNight)
+function calNightHtml(n) {
+  if (n.kind === 'double')  return '<i class="cal-fill is-double"></i>';
+  if (n.kind === 'blocked') return '<i class="cal-fill src-blocked"></i>';
+  const arriving = `src-${escHtml(n.entry.source)}`;
+  return n.leaving
+    ? `<i class="cal-fill is-leaving src-${escHtml(n.leaving.source)}"></i><i class="cal-fill is-arriving ${arriving}"></i>`
+    : `<i class="cal-fill ${arriving}"></i>`;
+}
+
+// Tooltip lines for one property's night
+function calNightTip(n, property) {
+  const line = (b, note = '') => {
+    const src = b.isBlocked ? 'blocked' : b.source;
+    return `<span class="tip-src src-${escHtml(src)}">${escHtml((b.isBlocked ? 'Blocked' : (b.summary || 'Guest')) + note)}</span>`;
+  };
+  const lines = property ? [`<span class="tip-prop">${escHtml(property)}</span>`] : [];
+  if (n.kind === 'double') {
+    lines.push('<span class="tip-double">Possible double booking</span>', ...n.stays.map(b => line(b)));
+    // Booking.com labels dates closed by hand like bookings, and direct
+    // bookings are the ones the owner closes there by hand
+    const sources = n.stays.map(b => b.source).sort();
+    if (sources.join() === 'booking,direct') lines.push('Or your own closure on Booking.com');
+  } else if (n.leaving) {
+    lines.push(line(n.leaving, ' leaves'), line(n.entry, ' arrives'));
+  } else {
+    lines.push(line(n.entry));
+  }
+  return lines;
+}
 
 function renderCalendar() {
   document.getElementById('cal-title').textContent = MONTHS[calMonth] + ' ' + calYear;
@@ -603,9 +797,15 @@ function renderCalendar() {
   while (grid.children.length > 7) grid.removeChild(grid.lastChild);
 
   const now = today();
+  // One lane per property, so stays at different properties never look like a
+  // clash. A property no longer in the settings gets one only in months it has
+  // entries for.
   const calBookings = visibleBookings();
-  const on = date => calBookings.filter(b => b.start <= date && b.end > date);
-  const sourcesOn = date => [...new Set(on(date).map(b => b.isBlocked ? 'blocked' : b.source))].sort();
+  const inMonth = calBookings.filter(b => b.start <= lastDay && b.end > firstDay);
+  const ids = currentProperty === 'all'
+    ? [...new Set([...properties.map(p => p.id), ...inMonth.map(b => b.propertyId)])]
+    : [currentProperty];
+  const lanes = ids.map(id => ({ name: propertyName(id), entries: calBookings.filter(b => b.propertyId === id) }));
 
   for (let i = 0; i < dow; i++) {
     const el = document.createElement('div');
@@ -616,28 +816,23 @@ function renderCalendar() {
     const date = new Date(calYear, calMonth, d);
     const el   = document.createElement('div');
     el.className  = 'cal-day';
-    el.textContent = d;
+    el.innerHTML  = `<span class="cal-num">${d}</span>`;
     if (date.getTime() === now.getTime()) el.classList.add('today');
-    if (turnaroundDays instanceof Map && turnaroundDays.has(localYmd(date))) el.classList.add('turnaround');
+    if (hasTurnaroundOn(turnaroundDays, localYmd(date), currentProperty)) el.classList.add('turnaround');
 
-    const matching = on(date);
-    if (matching.length > 0) {
-      const srcs = sourcesOn(date);
-      const key  = srcs.join('|');
-      if (srcs.length === 1) {
-        el.classList.add('booked', 'src-' + srcs[0]);
-      } else {
-        el.classList.add('multi');
-        el.style.setProperty('--c1', `var(--${srcs[0]})`);
-        el.style.setProperty('--c2', `var(--${srcs[1]})`);
-      }
-      // Round the ends of each run so consecutive nights read as one stay
-      if (sourcesOn(addDays(date, -1)).join('|') !== key) el.classList.add('cap-l');
-      if (sourcesOn(addDays(date, 1)).join('|')  !== key) el.classList.add('cap-r');
-      el.dataset.tip = `<b>${fmtDay(date)}</b>` + matching.map(b => {
-        const src = b.isBlocked ? 'blocked' : b.source;
-        return `<span class="tip-src src-${escHtml(src)}">${escHtml(b.isBlocked ? 'Blocked' : (b.summary || 'Guest'))}</span>`;
-      }).join('<br>');
+    const nights = lanes.map(l => calendarNight(l.entries, date));
+    if (nights.some(Boolean)) {
+      el.classList.add('taken');
+      if (nights.some(n => n && n.kind === 'double')) el.classList.add('double');
+      el.insertAdjacentHTML('afterbegin', nights.map((n, i) => {
+        if (!n) return '<span class="cal-lane"></span>';
+        // Round the ends of each run so consecutive nights read as one stay
+        const caps = (sameCalendarRun(calendarNight(lanes[i].entries, addDays(date, -1)), n) ? '' : ' cap-l')
+                   + (sameCalendarRun(n, calendarNight(lanes[i].entries, addDays(date, 1))) ? '' : ' cap-r');
+        return `<span class="cal-lane${caps}">${calNightHtml(n)}</span>`;
+      }).join(''));
+      el.dataset.tip = `<b>${fmtDay(date)}</b>` 
+        + nights.flatMap((n, i) => n ? calNightTip(n, lanes.length > 1 && lanes[i].name) : []).join('<br>');
     }
     grid.appendChild(el);
   }
@@ -679,7 +874,10 @@ document.addEventListener('scroll', hideTip, true);
 
 document.getElementById('timeline').addEventListener('click', e => {
   const bar = e.target.closest('.tl-bar');
-  if (bar) focusBooking(bar.dataset.k);
+  if (!bar) return;
+  const b = allBookings[bar.dataset.k];
+  if (b && b.fromHistory && b.end < today()) location.hash = '#history';
+  else focusBooking(bar.dataset.k);
 });
 
 // Hovering a card spotlights its bar on the timeline
@@ -712,7 +910,9 @@ function openDeleteModal(b) {
   pendingDeleteUid = b.uid;
   deleteTrigger    = document.activeElement;
   document.getElementById('delete-modal-body').innerHTML =
-    `The direct booking for <strong>${escHtml(b.summary || 'Guest')}</strong>, ${fmtDay(b.start)} → ${fmtDay(b.end)}, will be removed and its dates reopened. This can’t be undone.`;
+    `The direct booking for <strong>${escHtml(b.summary || 'Guest')}</strong>, ${fmtDay(b.start)} → ${fmtDay(b.end)}, ${b.end < today()
+      ? 'will be removed from your direct bookings. Its dates stay in the history. This can’t be undone.'
+      : 'will be removed and its dates reopened. This can’t be undone.'}`;
   document.getElementById('delete-modal-error').hidden = true;
   document.getElementById('delete-modal').style.display = 'flex';
   document.getElementById('delete-cancel-btn').focus();
@@ -753,7 +953,7 @@ async function confirmDelete() {
     const deletedUid = pendingDeleteUid;
     closeDeleteModal();
     allBookings = allBookings.filter(b => b.uid !== deletedUid);
-    turnaroundDays = findTurnarounds(allBookings);
+    refreshTurnarounds();
     renderAll();
   } catch(e) {
     err.textContent = 'Could not delete booking: ' + e.message;
@@ -784,7 +984,23 @@ function makeDemoBookings() {
     reference: ref, name, email, cell,
     viewUrl: `https://www.lekkeslaap.co.za/suppliers/bookings/quotation/${ref}`,
   });
+  // Past stays for the History page, recorded for the last 100 days
+  historySince = d(-100);
+  const past = (...args) => ({ ...b(...args), fromHistory: true });
+  cancelledStays = [past('booking', 'Booking.com Guest', -30, 3, false, null, 1)];
   return [
+    past('airbnb',     'Airbnb Guest',      -95, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -84, 2, false, null, 1),
+    past('booking',    'Booking.com Guest', -71, 7, false, null, 1),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -58, 3, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -44, 5, false, null, 1),
+    past('direct',     'Direct Guest',      -24, 2, false, null, 1),
+    past('airbnb',     'Airbnb Guest',      -12, 4, false, null, 1),
+    past('booking',    'Booking.com Guest', -88, 5, false, null, 2),
+    past('airbnb',     'Airbnb Guest',      -62, 3, false, null, 2),
+    past('airbnb',     null,                -50, 4, true,  null, 2),
+    past('booking',    'Booking.com Guest', -33, 6, false, null, 2),
+    past('lekkeslaap', 'Lekkeslaap Guest',  -10, 2, false, null, 2),
     // Property 1 — Scottburgh Beach House
     b('lekkeslaap', 'Mia Pretorius',     -3, 3, false, ls('LS-DEMO05', 'Mia Pretorius',    'mia@example.co.za',    '+27845556666'), 1), // checks out today → same-day swap turnaround
     b('airbnb',     'Airbnb Guest',       0, 5, false, null, 1),                                                                          // checks in today → same-day swap
@@ -798,8 +1014,8 @@ function makeDemoBookings() {
     b('airbnb',     null,  6, 2, true,   null, 1),
     // Property 2 — Durban City Apartment
     b('airbnb',     'Airbnb Guest',       1, 3, false, null, 2),
-    b('booking',    'Booking.com Guest',  4, 4, false, null, 2), // checks out day 4 → same-day swap
-    b('lekkeslaap', 'Sarel du Plessis',   4, 5, false, ls('LS-DEMO04', 'Sarel du Plessis', 'sarel@example.co.za',  '+27723334444'), 2), // checks in day 4 → same-day swap
+    b('booking',    'Booking.com Guest',  4, 4, false, null, 2), // checks out day 8 → same-day swap
+    b('lekkeslaap', 'Sarel du Plessis',   8, 5, false, ls('LS-DEMO04', 'Sarel du Plessis', 'sarel@example.co.za',  '+27723334444'), 2), // checks in day 8 → same-day swap
     b('airbnb',     'Airbnb Guest',      20, 3, false, null, 2),
     b('booking',    'Booking.com Guest', 28, 6, false, null, 2),
     b('lekkeslaap', null, 18, 1, true,   null, 2),
@@ -807,8 +1023,24 @@ function makeDemoBookings() {
 }
 
 let currentMode = 'live';
+let configuredProperties = [];  // from /config; demo mode swaps in its own
+let hasLiveData = false;        // from /config: any calendar links set up?
 
-function setMode(mode) {
+function applyConfig(cfg) {
+  hasLiveData          = !!cfg.hasLiveData;
+  configuredPollMs     = cfg.pollIntervalMs || 0;
+  configuredProperties = cfg.properties || [];
+  // Show only filter buttons and legend items for configured platforms
+  applyActivePlatforms(cfg.activePlatforms || []);
+}
+
+function setMode(mode, force = false) {
+  modeChanges++;
+  if (mode === 'live' && currentMode === 'demo') {
+    properties = configuredProperties;
+    currentProperty = 'all';
+    buildPropertySwitcher(properties);
+  }
   currentMode = mode;
   document.getElementById('btn-live').classList.toggle('active', mode === 'live');
   document.getElementById('btn-demo').classList.toggle('active', mode === 'demo');
@@ -822,12 +1054,15 @@ function setMode(mode) {
       document.querySelector('.logo').appendChild(tag);
     }
     stopPolling();
+    loadingDone();   // a load still under way will be ignored
     currentProperty = 'all';
+    unreadSources = new Set();
+    resetHistory();
     turnaroundDays = new Map();
     allBookings = makeDemoBookings();
-    turnaroundDays = findTurnarounds(allBookings);
+    refreshTurnarounds();
     console.log('[demo] allBookings count:', allBookings.length);
-    console.log('[demo] turnaroundDays:', [...turnaroundDays.keys()]);
+    console.log('[demo] turnaroundDays:', [...turnaroundDays].map(([pid, days]) => ({ pid, dates: [...days.keys()] })));
     console.log('[demo] sample starts/ends:', allBookings.slice(0,4).map(b => ({
       name: b.summary, start: localYmd(b.start),
       end: localYmd(b.end), pid: b.propertyId
@@ -844,15 +1079,20 @@ function setMode(mode) {
     if (demoTag) demoTag.remove();
     document.getElementById('last-updated').classList.remove('demo');
     document.getElementById('last-updated').textContent = '';
-    loadAll();
+    startPolling(configuredPollMs);
+    loadAll(force);
   }
 }
 
 // ── Auto-refresh & staleness ─────────────────────────────────
 
 function updateLastUpdatedLabel() {
-  if (!lastLoadedAt) return;
   const el = document.getElementById('last-updated');
+  if (!lastLoadedAt) {
+    el.textContent = 'Not updated yet';
+    el.classList.add('stale');
+    return;
+  }
   const mins = Math.floor((Date.now() - lastLoadedAt) / 60000);
   if (mins < 1)       el.textContent = 'Updated just now';
   else if (mins < 60) el.textContent = `Updated ${mins} min${mins > 1 ? 's' : ''} ago`;
@@ -891,6 +1131,7 @@ function stopPolling() {
 
 // ── Init ──────────────────────────────────────────────────────
 
+showPage();
 renderHeroDate();
 renderTimeline();
 renderCalendar();
@@ -898,15 +1139,10 @@ renderCalendar();
 fetch('/config')
   .then(r => r.json())
   .then(cfg => {
-    properties = cfg.properties || [];
+    applyConfig(cfg);
+    properties = configuredProperties;
     buildPropertySwitcher(properties);
-    // Show only filter buttons and legend items for configured platforms
-    applyActivePlatforms(cfg.activePlatforms || []);
-    if (cfg.hasLiveData) setMode('live');
-    else setMode('demo');
-    if (cfg.pollIntervalMs > 0 && cfg.hasLiveData) {
-      startPolling(cfg.pollIntervalMs);
-    }
+    setMode(cfg.hasLiveData ? 'live' : 'demo');
   })
   .catch(() => setMode('demo'));
 

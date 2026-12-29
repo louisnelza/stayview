@@ -1,10 +1,11 @@
 {
   "name": "stayview",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Short-term rental booking dashboard",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test",
     "build": "pkg server.js --config package.json --output dist/stayview"
   },
   "pkg": {
@@ -19,6 +20,7 @@
       "book.html",
       "js/shared.js",
       "js/dashboard.js",
+      "js/history-page.js",
       "js/booking.js",
       "css/shared.css",
       "css/dashboard.css",
