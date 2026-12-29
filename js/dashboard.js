@@ -20,12 +20,14 @@ let turnaroundDays   = new Map(); // Map of propertyId -> Map of dateStr -> { ty
 
 // ── Direct bookings blocked on the platforms? (#77) ───────────
 let blockChecks = new Map(); // direct booking -> result of checkDirectBookingsBlocked
+let unreadSources = new Set(); // "propertyId:platform" of calendars that have never been read
 
 // Platforms configured for a property, from /config. Demo properties have no
-// config, so use the platforms that appear in their bookings.
+// config, so use the platforms that appear in their bookings. A calendar that
+// has never been read can't show whether nights are blocked, so it is left out.
 function platformsFor(propertyId) {
   const p = properties.find(x => x.id === propertyId);
-  if (p && Array.isArray(p.platforms)) return p.platforms;
+  if (p && Array.isArray(p.platforms)) return p.platforms.filter(name => !unreadSources.has(`${propertyId}:${name}`));
   return [...new Set(allBookings.filter(b => b.propertyId === propertyId && b.source !== 'direct').map(b => b.source))].sort();
 }
 
@@ -99,12 +101,23 @@ function refreshTurnarounds() {
 // ── Auto-refresh ──────────────────────────────────────────────
 let pollInterval    = null;   // setInterval handle
 let pollMs          = 0;      // 0 = disabled
+let configuredPollMs = 0;     // from /config; used whenever Live is showing
 let lastLoadedAt    = null;   // Date of last successful fetch
 let stalenessTimer  = null;   // setInterval for "X min ago" display
 
 // ── Data loading ──────────────────────────────────────────────
 
+// Goes up each time Live or Demo is chosen, so a load that finishes after
+// the switch can tell that its result is no longer wanted.
+let modeChanges = 0;
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  return { ok: res.ok, data: await res.json() };
+}
+
 async function loadAll(force = false) {
+  const startedIn = modeChanges;
   const btn = document.getElementById('refresh-btn');
   btn.disabled = true;
   btn.classList.add('is-loading');
@@ -113,92 +126,20 @@ async function loadAll(force = false) {
   document.getElementById('error-area').innerHTML = '';
 
   try {
-    const url = force ? '/calendars?force=1' : '/calendars';
-    const res = await fetch(`${window.location.origin}${url}`);
-    if (!res.ok) throw new Error('Server returned ' + res.status);
-    const results = await res.json();
-    allBookings = [];
-    const warnings = [];
-
-    for (const r of results) {
-      // Stale cache — source failed but serving last known good data
-      if (r.stale) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: using cached data — ${r.staleReason || 'platform temporarily unavailable'}`);
-      }
-      if (!r.success) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: ${r.error || 'fetch failed'}`);
-        continue;
-      }
-      if (!r.data || !r.data.includes('BEGIN:VCALENDAR')) {
-        warnings.push(`<strong>${SOURCE_LABELS[r.name] || r.name}</strong>: response was not a valid iCal feed`);
-        continue;
-      }
-      // A well-formed calendar with no events is normal — the platform
-      // simply has no bookings or blocked dates right now — so it is not
-      // reported. Failed fetches and non-iCal responses are caught above.
-      allBookings.push(...parseIcal(r.data, r.name, r.propertyId || 1));
-    }
-
-    // No longer used — clear what older versions saved in this browser
-    try { localStorage.removeItem('stayview_counts'); } catch(e) {}
-
-    // Load direct bookings from server
-    try {
-      const directRes  = await fetch('/api/bookings');
-      const directData = await directRes.json();
-      if (!directRes.ok) {
-        warnings.push(`<strong>Direct bookings</strong>: ${escHtml(directData.error || 'could not be loaded')}`);
-      } else {
-        directData.forEach(b => {
-          allBookings.push({
-            uid:       b.uid,
-            source:    'direct',
-            summary:   b.name,
-            start:     parseYmd(b.checkin),
-            end:       parseYmd(b.checkout),
-            nights:    b.nights,
-            isBlocked: false,
-            details:   null,
-            propertyId: b.propertyId || 1,
-            status:    b.status,
-            email:     b.email,
-            phone:     b.phone,
-          });
-        });
-      }
-    } catch(e) { console.warn('Could not load direct bookings:', e); }
-
-    // Stays the platforms have dropped from their feeds (#86)
-    resetHistory();
-    try {
-      const histRes  = await fetch('/api/history');
-      const histData = await histRes.json();
-      if (!histRes.ok) {
-        historyError = histData.error || 'The booking history could not be loaded.';
-        warnings.push(`<strong>Booking history</strong>: ${escHtml(historyError)}`);
-      } else {
-        addHistory(histData);
-      }
-    } catch(e) { console.warn('Could not load booking history:', e); }
-
-    allBookings.sort((a, b) => a.start - b.start);
-    refreshTurnarounds();
-
-    if (warnings.length) {
-      document.getElementById('error-area').innerHTML =
-        `<div class="error-box">${icon('alert')}<div class="error-title">Some calendars had issues</div><ul>${warnings.map(w => `<li>${w}</li>`).join('')}</ul></div>`;
-    }
-    lastLoadedAt = new Date();
-    // Sync with server's actual fetch time if available
-    try {
-      const tsRes = await fetch('/last-updated');
-      const tsData = await tsRes.json();
-      if (tsData.lastFetchedAt) lastLoadedAt = new Date(tsData.lastFetchedAt);
-    } catch(e) {}
-    updateLastUpdatedLabel();
-    startStalenessTimer();
-    renderAll();
+    // Fetch everything first and change nothing on the page until it is all in
+    const calendars = await fetchJson(force ? '/calendars?force=1' : '/calendars');
+    if (!calendars.ok) throw new Error('Calendars could not be loaded');
+    const optional = (url, what) => fetchJson(url).catch(e => { console.warn(`Could not load ${what}:`, e); return null; });
+    const [direct, history, updated] = await Promise.all([
+      optional('/api/bookings', 'direct bookings'),
+      optional('/api/history', 'booking history'),
+      optional('/last-updated', 'last update time'),
+    ]);
+    if (startedIn !== modeChanges) return;
+    showLoaded(calendars.data, direct, history, updated);
   } catch(e) {
+    if (startedIn !== modeChanges) return;
+    console.error('[StayView] Load failed:', e);
     document.getElementById('bookings-area').innerHTML = '';
     document.getElementById('error-area').innerHTML = `
       <div class="error-box">
@@ -207,8 +148,106 @@ async function loadAll(force = false) {
       </div>`;
     document.getElementById('hero-brief').textContent = 'Calendars could not be loaded.';
   }
+  loadingDone();
+}
+
+function loadingDone() {
+  const btn = document.getElementById('refresh-btn');
   btn.disabled = false;
   btn.classList.remove('is-loading');
+}
+
+// The Refresh button. In Demo it rebuilds the sample data, unless calendar
+// links have been added since the page opened: then it goes Live.
+async function refresh() {
+  if (currentMode !== 'demo') return loadAll(true);
+  const startedIn = modeChanges;
+  try {
+    const { ok, data } = await fetchJson('/config');
+    if (startedIn !== modeChanges) return;
+    if (ok && data.hasLiveData && !hasLiveData) {
+      applyConfig(data);
+      return setMode('live', true);
+    }
+  } catch(e) { console.warn('Could not check for calendar links:', e); }
+  if (startedIn === modeChanges) setMode('demo');
+}
+
+// One line for the warning box about a calendar that could not be read
+function sourceWarning(r) {
+  const name  = escHtml(SOURCE_LABELS[r.name] || r.name);
+  const where = properties.length > 1 && propertyName(r.propertyId) ? ` (${escHtml(propertyName(r.propertyId))})` : '';
+  if (r.success && r.stale) {
+    const at = r.fetchedAt ? new Date(r.fetchedAt) : null;
+    const when = at ? ` from ${fmtDay(at)}, ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '';
+    return `<strong>${name}</strong>${where}: could not be read, so this is the last copy${when}. New bookings may be missing. (${escHtml(r.staleReason || 'platform temporarily unavailable')})`;
+  }
+  return `<strong>${name}</strong>${where}: could not be read, so its bookings are missing. Check the calendar link. (${escHtml(r.error || 'fetch failed')})`;
+}
+
+function showLoaded(results, direct, history, updated) {
+  allBookings = [];
+  unreadSources = new Set();
+  const warnings = [];
+
+  for (const r of results) {
+    if (!r.success || r.stale) warnings.push(sourceWarning(r));
+    if (!r.success) {
+      unreadSources.add(`${r.propertyId}:${r.name}`);
+      continue;
+    }
+    // A well-formed calendar with no events is normal — the platform
+    // simply has no bookings or blocked dates right now — so it is not
+    // reported.
+    allBookings.push(...parseIcal(r.data, r.name, r.propertyId || 1));
+  }
+
+  // No longer used — clear what older versions saved in this browser
+  try { localStorage.removeItem('stayview_counts'); } catch(e) {}
+
+  // Direct bookings
+  if (direct && !direct.ok) {
+    warnings.push(`<strong>Direct bookings</strong>: ${escHtml(direct.data.error || 'could not be loaded')}`);
+  } else if (direct) {
+    direct.data.forEach(b => {
+      const start = parseYmd(b.checkin), end = parseYmd(b.checkout);
+      allBookings.push({
+        uid:       b.uid,
+        source:    'direct',
+        summary:   b.name,
+        start, end,
+        nights:    nightsBetween(start, end),
+        isBlocked: false,
+        details:   null,
+        propertyId: b.propertyId || 1,
+        status:    b.status,
+        email:     b.email,
+        phone:     b.phone,
+      });
+    });
+  }
+
+  // Stays the platforms have dropped from their feeds (#86)
+  resetHistory();
+  if (history && !history.ok) {
+    historyError = history.data.error || 'The booking history could not be loaded.';
+    warnings.push(`<strong>Booking history</strong>: ${escHtml(historyError)}`);
+  } else if (history) {
+    addHistory(history.data);
+  }
+
+  allBookings.sort((a, b) => a.start - b.start);
+  refreshTurnarounds();
+
+  if (warnings.length) {
+    document.getElementById('error-area').innerHTML =
+      `<div class="error-box">${icon('alert')}<div class="error-title">Some bookings may be missing or out of date</div><ul>${warnings.map(w => `<li>${w}</li>`).join('')}</ul></div>`;
+  }
+  // When the server last read a calendar, which is not when this page asked
+  lastLoadedAt = updated && updated.ok && updated.data.lastFetchedAt ? new Date(updated.data.lastFetchedAt) : null;
+  updateLastUpdatedLabel();
+  startStalenessTimer();
+  renderAll();
 }
 
 function resetHistory() {
@@ -985,8 +1024,18 @@ function makeDemoBookings() {
 
 let currentMode = 'live';
 let configuredProperties = [];  // from /config; demo mode swaps in its own
+let hasLiveData = false;        // from /config: any calendar links set up?
 
-function setMode(mode) {
+function applyConfig(cfg) {
+  hasLiveData          = !!cfg.hasLiveData;
+  configuredPollMs     = cfg.pollIntervalMs || 0;
+  configuredProperties = cfg.properties || [];
+  // Show only filter buttons and legend items for configured platforms
+  applyActivePlatforms(cfg.activePlatforms || []);
+}
+
+function setMode(mode, force = false) {
+  modeChanges++;
   if (mode === 'live' && currentMode === 'demo') {
     properties = configuredProperties;
     currentProperty = 'all';
@@ -1005,7 +1054,9 @@ function setMode(mode) {
       document.querySelector('.logo').appendChild(tag);
     }
     stopPolling();
+    loadingDone();   // a load still under way will be ignored
     currentProperty = 'all';
+    unreadSources = new Set();
     resetHistory();
     turnaroundDays = new Map();
     allBookings = makeDemoBookings();
@@ -1028,15 +1079,20 @@ function setMode(mode) {
     if (demoTag) demoTag.remove();
     document.getElementById('last-updated').classList.remove('demo');
     document.getElementById('last-updated').textContent = '';
-    loadAll();
+    startPolling(configuredPollMs);
+    loadAll(force);
   }
 }
 
 // ── Auto-refresh & staleness ─────────────────────────────────
 
 function updateLastUpdatedLabel() {
-  if (!lastLoadedAt) return;
   const el = document.getElementById('last-updated');
+  if (!lastLoadedAt) {
+    el.textContent = 'Not updated yet';
+    el.classList.add('stale');
+    return;
+  }
   const mins = Math.floor((Date.now() - lastLoadedAt) / 60000);
   if (mins < 1)       el.textContent = 'Updated just now';
   else if (mins < 60) el.textContent = `Updated ${mins} min${mins > 1 ? 's' : ''} ago`;
@@ -1083,15 +1139,10 @@ renderCalendar();
 fetch('/config')
   .then(r => r.json())
   .then(cfg => {
-    properties = configuredProperties = cfg.properties || [];
+    applyConfig(cfg);
+    properties = configuredProperties;
     buildPropertySwitcher(properties);
-    // Show only filter buttons and legend items for configured platforms
-    applyActivePlatforms(cfg.activePlatforms || []);
-    if (cfg.hasLiveData) setMode('live');
-    else setMode('demo');
-    if (cfg.pollIntervalMs > 0 && cfg.hasLiveData) {
-      startPolling(cfg.pollIntervalMs);
-    }
+    setMode(cfg.hasLiveData ? 'live' : 'demo');
   })
   .catch(() => setMode('demo'));
 

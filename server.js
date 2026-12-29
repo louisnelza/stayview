@@ -1,11 +1,12 @@
 const http = require("http");
-const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const { parseIcal, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, fmtFull, SOURCE_LABELS } = require("./js/shared.js");
 const { KnownUidStore } = require("./booking-diff.js");
 const { BookingHistory, HistoryFileError } = require("./history.js");
 const { parseSummaryRange, summariseProperty } = require("./summary.js");
+const { fetchUrl } = require("./fetch-url.js");
+const { BookingsFileError, readBookingsFile, writeBookingsFile } = require("./bookings-file.js");
 
 // ── Config loading ───────────────────────────────────────────
 // Two config formats are supported intentionally:
@@ -183,7 +184,7 @@ function getSources() {
 // Failed sources serve last known good data instead of an error.
 // Cache is persisted to disk so it survives server restarts.
 let serverSourceCache   = {};     // { "1:airbnb": { result, fetchedAt } }
-let serverLastFetchedAt = null;   // timestamp of last poll attempt
+let serverSourceErrors  = {};     // { "1:airbnb": message } — sources whose last fetch failed
 let serverPollTimer     = null;   // setInterval handle
 
 function getCachePath() {
@@ -225,9 +226,29 @@ function saveDiskCache() {
   }
 }
 
-// Build results array from cache
+// One result per source: the last good copy, marked stale if the latest fetch
+// failed, or an error if the source has never been read successfully.
 function buildCachedResults() {
-  return Object.values(serverSourceCache).map(entry => entry.result);
+  const results = Object.entries(serverSourceCache).map(([key, { result, fetchedAt }]) => (
+    serverSourceErrors[key]
+      ? { ...result, stale: true, staleReason: serverSourceErrors[key], fetchedAt }
+      : result
+  ));
+  for (const property of getProperties()) {
+    for (const [name, url] of Object.entries(property.sources)) {
+      const key = `${property.id}:${name}`;
+      if (!url || serverSourceCache[key] || !serverSourceErrors[key]) continue;
+      results.push({ name, propertyId: property.id, success: false, data: "", error: serverSourceErrors[key] });
+    }
+  }
+  return results;
+}
+
+// When a calendar was last read successfully, or null. A failed attempt
+// doesn't count, so the dashboard can't say "just now" when nothing was read.
+function lastSuccessfulFetch() {
+  const times = Object.values(serverSourceCache).map(entry => entry.fetchedAt.getTime());
+  return times.length ? new Date(Math.max(...times)) : null;
 }
 
 // Load cache from disk on startup
@@ -255,7 +276,6 @@ function recordDirectBookings() {
   }
   getProperties().forEach((property, i) => {
     const bookings = directBookingsOf(property, i === 0, direct)
-      .filter(b => isValidYmd(b.checkin) && isValidYmd(b.checkout))
       .map(b => ({ uid: b.uid, start: parseYmd(b.checkin), end: parseYmd(b.checkout), isBlocked: false }));
     bookingHistory.record(property.id, "direct", bookings);
   });
@@ -317,11 +337,15 @@ function refreshSource(property, name, srcUrl) {
   if (refreshesInFlight.has(key)) return refreshesInFlight.get(key);
   const pending = (async () => {
     const text = await fetchUrl(srcUrl);
-    if (!text.includes('BEGIN:VCALENDAR')) throw new Error('No VCALENDAR');
+    if (!text.includes('BEGIN:VCALENDAR')) throw new Error('The link did not return a calendar');
     const result = cacheFreshSource(property, name, text);
     console.log(`  [P${property.id}:${name}] OK (${text.length} chars)`);
+    delete serverSourceErrors[key];
     return result;
-  })().finally(() => refreshesInFlight.delete(key));
+  })().catch(e => {
+    serverSourceErrors[key] = e.message;
+    throw e;
+  }).finally(() => refreshesInFlight.delete(key));
   refreshesInFlight.set(key, pending);
   return pending;
 }
@@ -353,8 +377,7 @@ async function serverFetchAll() {
   try {
     recordDirectBookings();
     await Promise.all(properties.map(fetchPropertySources));
-    serverLastFetchedAt = new Date();
-    console.log(`[server poll] Done at ${serverLastFetchedAt.toLocaleTimeString()}`);
+    console.log(`[server poll] Done at ${new Date().toLocaleTimeString()}`);
   } catch(e) {
     console.error('[server poll] Unexpected error:', e.message);
   }
@@ -414,44 +437,6 @@ function startBackgroundRefresh() {
   startCachePrimer();
 }
 
-const HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-  "Accept": "text/calendar, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Cache-Control": "no-cache",
-};
-
-function fetchUrl(targetUrl, redirectCount = 0) {
-  return new Promise((resolve, reject) => {
-    if (redirectCount > 10) return reject(new Error("Too many redirects"));
-    const parsed = new URL(targetUrl);
-    const options = {
-      hostname: parsed.hostname,
-      port: parsed.port || 443,
-      path: parsed.pathname + parsed.search,
-      headers: HEADERS,
-      timeout: 15000,
-    };
-    https.get(options, (res) => {
-      console.log(`  [${parsed.hostname}] HTTP ${res.statusCode}`);
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        // Resolve relative redirects against the current URL (keeps host and port)
-        const location = new URL(res.headers.location, targetUrl).href;
-        res.resume();
-        return fetchUrl(location, redirectCount + 1).then(resolve).catch(reject);
-      }
-      if (res.statusCode !== 200) {
-        res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
-      }
-      let data = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk) => (data += chunk));
-      res.on("end", () => resolve(data));
-    }).on("error", reject).on("timeout", () => reject(new Error("Request timed out")));
-  });
-}
-
 // ── Bookings storage ─────────────────────────────────────────
 function getBaseDir() {
   return process.pkg ? path.dirname(process.execPath) : __dirname;
@@ -461,43 +446,26 @@ function getBookingsPath() {
   return path.join(getBaseDir(), "bookings.json");
 }
 
-// bookings.json exists but can't be read as a list of bookings — for
-// example a typo after editing it by hand. It must never be treated as
-// empty: the next save would overwrite it and lose every direct booking.
-class BookingsFileError extends Error {}
-
-const BOOKINGS_UNREADABLE_FOR_HOST =
-  "bookings.json could not be read, so direct bookings are paused. Fix or restore the file; StayView has not changed it.";
 const BOOKINGS_UNREADABLE_FOR_GUEST =
   "We can't take bookings right now. Please try again later.";
-
-// No file yet means no direct bookings. Throws BookingsFileError if the
-// file exists but can't be read or isn't a list.
-function loadBookings() {
-  const p = getBookingsPath();
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch(e) {
-    if (e.code === "ENOENT") return [];
-    console.error(`[bookings] ${p} could not be read (${e.message}). Direct bookings are paused until it is fixed; the file has not been changed.`);
-    throw new BookingsFileError(e.message);
-  }
-  if (!Array.isArray(data)) {
-    console.error(`[bookings] ${p} is not a list of bookings. Direct bookings are paused until it is fixed; the file has not been changed.`);
-    throw new BookingsFileError("not a list of bookings");
-  }
-  return data;
+function bookingsUnreadableForHost(e) {
+  return `bookings.json has a problem, so direct bookings are paused: ${e.message}. Fix or restore the file, then click Refresh. StayView has not changed it.`;
 }
 
-// Write to a temporary file, then rename it over bookings.json, so a crash
-// or power cut mid-save leaves either the old file or the new one, never
-// a half-written one.
+// Throws BookingsFileError if the file can't be used (see bookings-file.js)
+function loadBookings() {
+  try {
+    return readBookingsFile(getBookingsPath());
+  } catch(e) {
+    if (e instanceof BookingsFileError) {
+      console.error(`[bookings] ${getBookingsPath()}: ${e.message}. Direct bookings are paused until it is fixed; the file has not been changed.`);
+    }
+    throw e;
+  }
+}
+
 function saveBookings(bookings) {
-  const p = getBookingsPath();
-  const tmp = p + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(bookings, null, 2));
-  fs.renameSync(tmp, p);
+  writeBookingsFile(getBookingsPath(), bookings);
 }
 
 // Details of the property the booking page sells. The page handles one
@@ -678,7 +646,6 @@ async function handleRequest(req, res) {
         recordDirectBookings();
         const properties = getProperties();
         await Promise.all(properties.map(fetchPropertySources));
-        serverLastFetchedAt = new Date();
       } catch(e) {
         console.error('[calendars] Force refresh error:', e.message);
       }
@@ -700,7 +667,6 @@ async function handleRequest(req, res) {
     try {
       const properties = getProperties();
       await Promise.all(properties.map(fetchPropertySources));
-      serverLastFetchedAt = new Date();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(buildCachedResults()));
     } catch (e) {
@@ -750,7 +716,7 @@ async function handleRequest(req, res) {
   // ── Last updated timestamp ────────────────────────────────────
   if (pathname === "/last-updated") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ lastFetchedAt: serverLastFetchedAt }));
+    res.end(JSON.stringify({ lastFetchedAt: lastSuccessfulFetch() }));
     return;
   }
 
@@ -899,7 +865,7 @@ async function handleRequest(req, res) {
       sendJson(res, 200, loadBookings());
     } catch(e) {
       if (!(e instanceof BookingsFileError)) throw e;
-      sendJson(res, 500, { error: BOOKINGS_UNREADABLE_FOR_HOST });
+      sendJson(res, 500, { error: bookingsUnreadableForHost(e) });
     }
     return;
   }
@@ -912,7 +878,7 @@ async function handleRequest(req, res) {
       bookings = loadBookings();
     } catch(e) {
       if (!(e instanceof BookingsFileError)) throw e;
-      sendJson(res, 500, { error: BOOKINGS_UNREADABLE_FOR_HOST });
+      sendJson(res, 500, { error: bookingsUnreadableForHost(e) });
       return;
     }
     const idx = bookings.findIndex(b => b.uid === uid);

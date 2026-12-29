@@ -108,6 +108,8 @@ Open `http://localhost:3456` in your browser.
 
 Guests can book directly at `http://your-server:3456/book` without going through a platform.
 
+> **⚠️ Don't put StayView on the internet as it is.** It has no login. Anyone who can open the booking page can also open the dashboard, see and delete your direct bookings with the guests' contact details, and read your private calendar links. Keep it on your home network. To offer `/book` to guests, put a reverse proxy in front that asks for a password on everything except `/book`, `/js/`, `/css/`, `/api/property`, `/api/availability` and `/api/book`. Match those `/api/` paths exactly: `/api/bookings` holds the guest details.
+
 **Double-booking protection.** The page shows a night as taken if it is booked or blocked on any platform feed, or already has a direct booking. When a guest sends a request, the server fetches every platform feed again before accepting it:
 
 - If a platform can't be reached, its cached copy is used only if it is under an hour old. Otherwise the request is refused with "We can't confirm availability right now", rather than treating that platform's nights as free.
@@ -135,7 +137,7 @@ To manually capture a walk-in or phone booking, add an entry to `bookings.json` 
 ]
 ```
 
-Click **Refresh** in the dashboard header to load the new booking. Direct bookings appear in purple and can be deleted from the dashboard with the bin button on their card.
+Give every booking its own `uid`, and write dates as `YYYY-MM-DD`. Click **Refresh** in the dashboard header to load the new booking. Direct bookings appear in purple and can be deleted from the dashboard with the bin button on their card.
 
 ### Blocking direct bookings on the platforms
 
@@ -151,7 +153,7 @@ The dashboard checks this for you. For every upcoming direct booking it compares
 
 Booking.com can't be checked: its calendar doesn't list dates it closed through a sync with another platform, and it labels everything it does list as "CLOSED - Not available". The check updates whenever StayView reads the calendars again — click **Refresh** after blocking. See [#77](https://github.com/louisnelza/stayview/issues/77) for options to make blocking automatic.
 
-If `bookings.json` can't be read after an edit — a missing comma, a stray bracket, or anything that isn't a list of bookings — StayView pauses direct bookings rather than risk overwriting the file. The dashboard shows a warning, guests are asked to try again later, and the file is left exactly as it is. Fix the mistake (a JSON validator will point to it) and click **Refresh**.
+If `bookings.json` can't be used after an edit — a missing comma, a stray bracket, a date like `2027-1-5`, or anything that isn't a list of bookings — StayView pauses direct bookings rather than risk overwriting the file. The dashboard shows a warning, guests are asked to try again later, and the file is left exactly as it is. Fix the mistake (a JSON validator will point to it) and click **Refresh**.
 
 ## Booking History
 
@@ -319,6 +321,8 @@ cd ~/stayview && git pull && sudo systemctl restart stayview
 
 ## Deploying to Render (live URL)
 
+> **⚠️ A Render address is public and StayView has no login.** If you add your real calendar links, anyone with the address can see your bookings and read those links. Use Render for the demo, and see the [warning about the booking page](#direct-booking-engine).
+
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy)
 
 1. Go to [render.com](https://render.com) and sign in with GitHub
@@ -327,7 +331,7 @@ cd ~/stayview && git pull && sudo systemctl restart stayview
    - **Runtime**: Node
    - **Build command**: *(leave empty)*
    - **Start command**: `node server.js`
-4. Under **Environment**, add your property variables (e.g. `PROPERTY_1_NAME`, `PROPERTY_1_AIRBNB` etc.)
+4. For a demo with sample data, skip this step. Under **Environment**, add your property variables (e.g. `PROPERTY_1_NAME`, `PROPERTY_1_AIRBNB` etc.)
 5. Click **Deploy**
 
 > Render's free tier spins down after inactivity — first load may take ~30 seconds. Fine for a demo, use a paid tier for production.

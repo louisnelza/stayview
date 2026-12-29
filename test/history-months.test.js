@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { historyMonths, parseYmd, nightsBetween } = require("../js/shared.js");
+const { historyMonths, latestHistoryYear, parseYmd, nightsBetween } = require("../js/shared.js");
 
 const stay = (checkin, checkout, extra = {}) => {
   const start = parseYmd(checkin), end = parseYmd(checkout);
@@ -42,4 +42,13 @@ test("a night claimed twice counts once; properties count separately", () => {
 
 test("no history and no stays", () => {
   assert.deepEqual(brief(months([], null)), [["2027-2", "current", 0, 0]]);
+});
+
+test("the page opens on the latest year with something in it", () => {
+  const stay = { propertyId: 1, source: "airbnb", start: parseYmd("2026-12-10"), end: parseYmd("2026-12-13"), nights: 3, isBlocked: false };
+  const newYearsDay = parseYmd("2027-01-01");
+  assert.equal(latestHistoryYear(historyMonths([stay], [1], parseYmd("2026-11-01"), newYearsDay)), 2026);
+  const january = { ...stay, start: parseYmd("2027-01-02"), end: parseYmd("2027-01-04"), nights: 2 };
+  assert.equal(latestHistoryYear(historyMonths([stay, january], [1], parseYmd("2026-11-01"), parseYmd("2027-01-05"))), 2027);
+  assert.equal(latestHistoryYear(historyMonths([], [1], newYearsDay, newYearsDay)), 2027);
 });
