@@ -120,9 +120,10 @@ Good to know:
 
 - **They aren't instant.** A platform has to update its calendar first, and StayView checks every 2 hours unless you change `POLL_INTERVAL_MINUTES`. Requests through `/book` are sent straight away.
 - **What is sent** — the platform, the dates and the number of nights, plus the property's name if you have more than one. Guest names, contact details and booking references are left out, because the message passes through Telegram.
-- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again every 5 minutes until the stay is over.
+- **If it can't be sent**, it waits in `pending-alerts.json` and is tried again until the stay is over: after 5 minutes at first, then less often, at most an hour apart.
 - **Dates you close by hand on Booking.com** can trigger an alert too, because its calendar labels them the same way as a booking.
 - **Cancellations and changed dates** don't have alerts of their own. If a platform gives a booking a new ID when its dates change, it arrives as a new booking.
+- **A booking that drops out of a calendar and comes back** within a day, with the same dates, isn't announced again.
 - **No alert** for bookings that were already there when a calendar was first read.
 
 > Your `.env` file is listed in `.gitignore` and will never be committed.

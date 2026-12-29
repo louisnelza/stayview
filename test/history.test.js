@@ -104,3 +104,33 @@ test("file: an unreadable history is never overwritten", t => {
   }
   assert.equal(console.error.mock.callCount(), 4);
 });
+
+test("only a stay briefly missing, with the same dates, is returning; anything else is new", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stayview-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "history.json");
+  const history = new BookingHistory(file);
+  const back = (b, now, source = "airbnb", propertyId = 1) => history.returning(propertyId, source, [b], now).length === 1;
+  const gone = records => history.save(read(records, "2026-12-11", []));   // missing since 11 December, 09:00
+
+  gone(read([], "2026-12-10", [A]));
+  assert.equal(back(A, at("2026-12-11", 11)), true);
+  assert.equal(back(A, at("2026-12-12", 8)), true);
+  assert.equal(back(A, at("2026-12-12", 9)), false, "gone for a day");
+  assert.equal(back(A, at("2026-12-11", 8)), false, "clock moved back");
+  assert.equal(back(stay("a", "2026-12-15", "2026-12-19"), at("2026-12-11", 11)), false, "other dates");
+  assert.equal(back(stay("b", "2026-12-15", "2026-12-18"), at("2026-12-11", 11)), false, "other ID");
+  assert.equal(back(A, at("2026-12-11", 11), "booking"), false, "other platform");
+  assert.equal(back(A, at("2026-12-11", 11), "airbnb", 2), false, "other property");
+
+  // Recorded and still there, such as after a crash before the alert was queued
+  history.save(read([], "2026-12-11", [A]));
+  assert.equal(back(A, at("2026-12-11", 11)), false);
+
+  // Dates that were blocked, then booked, in a calendar without IDs
+  history.save([{ ...read([], "2026-12-10", [stay("", "2026-12-15", "2026-12-18", true)])[0], missingSince: at("2026-12-11").toISOString() }]);
+  assert.equal(back(stay("", "2026-12-15", "2026-12-18"), at("2026-12-11", 11)), false);
+
+  fs.writeFileSync(file, "not json");
+  assert.equal(back(A, at("2026-12-11", 11)), false);
+});
