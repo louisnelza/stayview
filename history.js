@@ -28,6 +28,8 @@ const { localYmd, parseYmd, isValidYmd, nightsBetween } = require("./js/shared.j
 
 class HistoryFileError extends Error {}
 
+const RETURNING_WITHIN_MS = 24 * 60 * 60 * 1000;
+
 // Stays keep their UID when their dates change. Blocks are keyed by date as
 // well, because platforms reuse or reissue their UIDs as dates move on.
 // Never built from the summary, which can hold a guest's name.
@@ -114,16 +116,26 @@ class BookingHistory {
     }
   }
 
-  // Whether a stay just recorded had been seen before. A platform can leave
-  // one out of its calendar for a while; when it returns, it isn't new.
-  // If the history can't be read, the stay counts as new.
-  isReturning(propertyId, source, b) {
+  // Which of these stays are back after a gap in the platform's calendar, so
+  // they aren't new. Call it before record(), which clears missingSince.
+  // Kept narrow, because missing a new booking is worse than repeating an old
+  // one: gone for a longer time or back with other dates counts as new, and
+  // so does everything if the history can't be read.
+  returning(propertyId, source, bookings, now = new Date()) {
+    let records;
     try {
-      const key = historyKey(b, localYmd(b.start), localYmd(b.end));
-      return this.load().some(r => r.propertyId === propertyId && r.source === source && r.key === key && r.firstSeen < r.lastSeen);
+      records = this.load().filter(r => r.propertyId === propertyId && r.source === source && !r.isBlocked && r.missingSince);
     } catch (e) {
-      return false;
+      return [];
     }
+    return bookings.filter(b => {
+      const checkin = localYmd(b.start), checkout = localYmd(b.end);
+      const key = historyKey(b, checkin, checkout);
+      return records.some(r => {
+        const goneMs = now - new Date(r.missingSince);
+        return r.key === key && r.checkin === checkin && r.checkout === checkout && goneMs >= 0 && goneMs < RETURNING_WITHIN_MS;
+      });
+    });
   }
 
   // For /api/history: earliest check-in first, without the booking keys.

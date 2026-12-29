@@ -304,6 +304,7 @@ function detectBookingChanges(property, source, text) {
     console.warn(`  [diff] ${sourceKey} could not parse feed: ${e.message}`);
     return;
   }
+  const returning = bookingHistory.returning(property.id, source, bookings);
   bookingHistory.record(property.id, source, bookings);
   const result = knownUids.update(sourceKey, bookings);
   if (result.baseline) {
@@ -315,9 +316,9 @@ function detectBookingChanges(property, source, text) {
     return;
   }
   result.removed.forEach(uid => console.log(`  [diff] ${sourceKey} UID no longer in feed: ${uid}`));
-  const returning = result.added.filter(b => bookingHistory.isReturning(property.id, source, b));
-  if (returning.length > 0) console.log(`  [diff] ${sourceKey} back in the feed: ${returning.length}`);
   const added = result.added.filter(b => !returning.includes(b));
+  const back = result.added.length - added.length;
+  if (back > 0) console.log(`  [diff] ${sourceKey} back in the feed: ${back}`);
   if (added.length > 0) handleNewBookings(property, source, added);
 }
 

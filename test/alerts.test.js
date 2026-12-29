@@ -84,6 +84,22 @@ test("waiting alerts are retried without a calendar check", async t => {
   assert.deepStrictEqual([sent.length, q.pending.length], [1, 0]);
 });
 
+test("retries slow down to once an hour, and speed up again after a success", async t => {
+  const waits = [];
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => { waits.push(ms / 60000); return { unref() {} }; });
+  let up = false;
+  const q = new AlertQueue(path.join(tempDir(t), "pending-alerts.json"), () => async () => { if (!up) throw new Error("offline"); });
+  q.add("airbnb", [stay()], null);
+  for (let i = 0; i < 6; i++) await q.flush();
+  assert.deepStrictEqual(waits, [5, 10, 20, 40, 60, 60]);
+  up = true;
+  await q.flush();
+  up = false;
+  q.add("airbnb", [stay()], null);
+  await q.flush();
+  assert.deepStrictEqual(waits.slice(6), [5]);
+});
+
 test("a message Telegram refuses doesn't hold up the others; an outage stops the round", async t => {
   const tried = [];
   let status = 400;
@@ -298,13 +314,16 @@ test("a booking that leaves the calendar and comes back is not new", async t => 
     await refresh();
   }
   assert.strictEqual(log().split("back in the feed: 1").length - 1, 2);
-  // A new booking still gets through afterwards
-  fs.writeFileSync(file("feed.ics"), feed(FIRST, b, ["c", "20990701", "20990704", "Reserved"]));
-  await refresh();
-  await until(() => sent().length >= 2, "The alerts were not sent");
-  assert.deepStrictEqual(sent().map(s => s.split("\n").length), [3, 3]);   // one property, so no name
-  assert.match(sent()[0], /Jun/);
-  assert.match(sent()[1], /Jul/);
+  // A new booking still gets through afterwards, and so does the same ID
+  // coming back with other dates
+  const c = ["c", "20990701", "20990704", "Reserved"];
+  for (const events of [[FIRST, b, c], [FIRST, c], [FIRST, c, ["b", "20990901", "20990904", "Reserved"]]]) {
+    fs.writeFileSync(file("feed.ics"), feed(...events));
+    await refresh();
+  }
+  await until(() => sent().length >= 3, "The alerts were not sent");
+  assert.deepStrictEqual(sent().map(s => s.split("\n").length), [3, 3, 3]);   // one property, so no name
+  assert.deepStrictEqual(sent().map(s => s.match(/ (Jun|Jul|Sept?) /)[1].slice(0, 3)), ["Jun", "Jul", "Sep"]);
 });
 
 test("alerts left from before a restart are sent at startup, with no calendar checks", async t => {

@@ -1,7 +1,8 @@
 // ── alerts.js ────────────────────────────────────────────────
 // Tells the host about new bookings (#2). Alerts wait in pending-alerts.json
 // until they have been sent, so one isn't lost when the internet is down or
-// StayView restarts; whatever is left is tried again every few minutes.
+// StayView restarts; whatever is left is tried again after 5 minutes,
+// then less and less often, down to once an hour.
 //
 // Alerts pass through an outside service, so they hold only the platform,
 // the dates and the nights, plus the property's name if there are several.
@@ -24,6 +25,7 @@ function alertText(source, booking, propertyName) {
 }
 
 const RETRY_MS = 5 * 60 * 1000;
+const MAX_RETRY_MS = 60 * 60 * 1000;
 
 class AlertQueue {
   // getSend() returns a function that sends one text, or null if alerts are off
@@ -32,6 +34,7 @@ class AlertQueue {
     this.getSend = getSend;
     this.retryMs = retryMs;
     this.retryTimer = null;
+    this.failedRounds = 0;   // in a row, with nothing sent
     this.flushing = null;
     this.pending = [];
     try {
@@ -70,7 +73,7 @@ class AlertQueue {
   }
 
   async sendAll() {
-    let i = 0;
+    let i = 0;   // alerts before this one were refused in this round
     while (i < this.pending.length) {
       const send = this.getSend();
       if (!send) return;
@@ -78,23 +81,26 @@ class AlertQueue {
       if (next.until > localYmd(new Date())) {   // too late to be news otherwise
         try {
           await send(next.text);
+          this.failedRounds = 0;
           console.log("[alerts] New booking alert sent");
         } catch(e) {
-          console.warn(`[alerts] Not sent: ${e.message}. ${this.pending.length} waiting; trying again in a few minutes.`);
-          this.retryLater();
-          if (e.status !== 400) return;
-          i++;   // Telegram refused this message, but may accept the others
-          continue;
+          console.warn(`[alerts] Not sent: ${e.message}. ${this.pending.length} waiting; will try again.`);
+          i++;
+          if (e.status !== 400) break;
+          continue;   // Telegram refused this message, but may accept the others
         }
       }
       this.pending.splice(i, 1);
       this.save();
     }
+    if (i > 0) this.retryLater();
   }
 
   retryLater() {
     clearTimeout(this.retryTimer);
-    this.retryTimer = setTimeout(() => this.flush(), this.retryMs);
+    const wait = Math.min(this.retryMs * 2 ** this.failedRounds, MAX_RETRY_MS);
+    this.failedRounds++;
+    this.retryTimer = setTimeout(() => this.flush(), wait);
     this.retryTimer.unref();
   }
 }
