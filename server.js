@@ -286,20 +286,20 @@ function sendTurnaroundReminders() {
     const properties = getProperties();
     let direct = [];
     try {
-      direct = loadBookings();
+      direct = readBookingsFile(getBookingsPath());   // not loadBookings, which logs a problem every time
     } catch(e) {
-      if (!(e instanceof BookingsFileError)) throw e;   // already logged; the calendars still count
+      if (!(e instanceof BookingsFileError)) throw e;   // the calendars still count
     }
-    properties.forEach((property, i) => {
+    const reminders = properties.map((property, i) => {
       const bookings = directStays(property, i === 0, direct);
       for (const [platform, url] of Object.entries(property.sources)) {
         const cached = url && serverSourceCache[`${property.id}:${platform}`];
         if (cached) bookings.push(...parseIcal(cached.result.data, platform, property.id));
       }
-      const reminder = turnaroundReminder(property.id, bookings, properties.length > 1 ? property.name : null);
-      if (reminder) alerts.addOnce(reminder);
-    });
-    alerts.flush();
+      return turnaroundReminder(property.id, bookings, properties.length > 1 ? property.name : null);
+    }).filter(Boolean);
+    // Only for something new: flushing every time would cut short the wait between retries
+    if (alerts.setReminders(reminders)) alerts.flush();
   } catch(e) {
     console.warn("[alerts] Could not check for turnarounds:", e.message);
   }

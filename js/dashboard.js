@@ -698,10 +698,10 @@ function renderBookings() {
         html += `<div class="turnaround-banner">${icon('arrive')}New guest arriving — confirm the unit is serviced and ready</div>`;
       }
       // Same-day swaps in the coming week, so cleaning can be planned (#62)
-      const swap = upcomingSwap(turnaroundDays, b, now, SWAP_WARNING_DAYS);
-      const swapKey = swap && `${b.propertyId}|${localYmd(swap.date)}`;
-      if (swap && !swapsShown.has(swapKey)) {
-        swapsShown.add(swapKey);
+      for (const swap of upcomingSwaps(turnaroundDays, b, now, SWAP_WARNING_DAYS)) {
+        const key = `${b.propertyId}|${localYmd(swap.date)}`;
+        if (swapsShown.has(key)) continue;
+        swapsShown.add(key);
         const when = swap.days === 1 ? 'tomorrow' : `on ${fmtDay(swap.date)}, in ${swap.days} days`;
         html += `<div class="turnaround-banner">${icon('swap')}Same-day turnaround ${when} — one guest leaves and the next arrives</div>`;
       }

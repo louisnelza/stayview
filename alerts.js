@@ -86,13 +86,19 @@ class AlertQueue {
     this.save();
   }
 
-  // Queue a reminder ({ key, text, until }) unless that key is waiting or was sent
-  addOnce(reminder) {
-    if (!this.getSend()) return;
-    const { key } = reminder;
-    if (this.pending.some(a => a.key === key) || this.sentKeys.some(s => s.sentKey === key)) return;
-    this.pending.push(reminder);
+  // reminders: every one due now, as { key, text, until }. Queues those not yet
+  // waiting or sent, and drops waiting ones that no longer apply, such as when
+  // the booking was cancelled. Returns whether anything was queued.
+  setReminders(reminders) {
+    if (!this.getSend()) return false;
+    const due = new Set(reminders.map(r => r.key));
+    const kept = this.pending.filter(a => !a.key || due.has(a.key));
+    const known = new Set([...kept.map(a => a.key), ...this.sentKeys.map(s => s.sentKey)]);
+    const added = reminders.filter(r => !known.has(r.key));
+    if (added.length === 0 && kept.length === this.pending.length) return false;
+    this.pending = [...kept, ...added];
     this.save();
+    return added.length > 0;
   }
 
   // Send what is waiting, oldest first. Never throws, and only one runs at a
@@ -121,7 +127,7 @@ class AlertQueue {
           continue;   // Telegram refused this message, but may accept the others
         }
       }
-      this.pending.splice(i, 1);
+      this.pending = this.pending.filter(a => a !== next);   // the list may have changed while sending
       this.save();
     }
     if (i > 0) this.retryLater();

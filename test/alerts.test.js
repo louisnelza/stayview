@@ -245,14 +245,14 @@ const feed = (...events) => ["BEGIN:VCALENDAR", ...events.flatMap(([uid, from, t
   ["BEGIN:VEVENT", `UID:${uid}`, `DTSTART;VALUE=DATE:${from}`, `DTEND;VALUE=DATE:${to}`, `SUMMARY:${summary}`, "END:VEVENT"]), "END:VCALENDAR"].join("\r\n");
 
 const FIRST = ["a", "20990501", "20990503", "Reserved"];
-async function startServer(t, config = "", files = {}) {
+async function startServer(t, config = "", files = {}, edit = code => code) {
   const dir = tempDir(t);
   const file = name => path.join(dir, name);
   for (const f of fs.readdirSync(ROOT)) if (/\.(js|html)$/.test(f)) fs.copyFileSync(path.join(ROOT, f), file(f));
   fs.cpSync(path.join(ROOT, "js"), file("js"), { recursive: true });
   const port = await new Promise(r => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
   const code = fs.readFileSync(file("server.js"), "utf8");
-  fs.writeFileSync(file("server.js"), code.replace("const PORT = 3456;", `const PORT = ${port};`));
+  fs.writeFileSync(file("server.js"), edit(code.replace("const PORT = 3456;", `const PORT = ${port};`)));
   fs.writeFileSync(file("preload.js"), PRELOAD);
   fs.writeFileSync(file(".env"), `PROPERTY_1_NAME=Test\nPROPERTY_1_AIRBNB=https://calendar.example/x.ics\nTELEGRAM_BOT_TOKEN=${TOKEN}\nTELEGRAM_CHAT_ID=42\n${config}`);
   fs.writeFileSync(file("feed.ics"), feed(FIRST));
@@ -379,32 +379,72 @@ test("a reminder is sent once, even after a restart, and dropped when it is too 
   const reminder = { key: "turnaround|1|2099-05-05", text: "tomorrow", until: "2099-05-05" };
   const open = () => new AlertQueue(file, () => async text => { sent.push(text); });
   const first = open();
-  first.addOnce(reminder);
-  first.addOnce(reminder);
+  assert.deepStrictEqual([first.setReminders([reminder]), first.setReminders([reminder])], [true, false]);
   await first.flush();
   const second = open();
-  second.addOnce(reminder);
+  assert.strictEqual(second.setReminders([reminder]), false);
   second.add("airbnb", [stay()], null);   // saving something else keeps the record
   await second.flush();
   const third = open();
-  third.addOnce(reminder);
-  third.addOnce({ key: "old", text: "too late", until: "2020-01-01" });
+  third.setReminders([reminder, { key: "old", text: "too late", until: "2020-01-01" }]);
+  third.sentKeys.push({ sentKey: "older", until: "2020-01-01" });
   await third.flush();
   assert.deepStrictEqual(sent.map(s => s.split("\n")[0]), ["tomorrow", "New Airbnb booking"]);
   assert.deepStrictEqual(third.pending, []);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")).map(a => a.sentKey), [reminder.key]);   // old records go
 });
 
+test("a reminder is dropped when its turnaround falls away, and takes no other alert with it", async t => {
+  const reminder = { key: "turnaround|1|2099-05-05", text: "tomorrow", until: "2099-05-05" };
+  const waiting = new AlertQueue(path.join(tempDir(t), "a.json"), () => async () => {});
+  waiting.add("airbnb", [stay()], null);
+  waiting.setReminders([reminder]);
+  waiting.setReminders([]);
+  assert.deepStrictEqual(waiting.pending.map(a => a.key), [undefined]);
+
+  // It falls away while it is being sent: the alert behind it must still go
+  const sent = [];
+  const q = new AlertQueue(path.join(tempDir(t), "b.json"), () => async text => { if (sent.length === 0) q.setReminders([]); sent.push(text.split("\n")[0]); });
+  q.setReminders([reminder]);
+  q.add("airbnb", [stay()], null);
+  await q.flush();
+  assert.deepStrictEqual([sent, q.pending], [["tomorrow", "New Airbnb booking"], []]);
+});
+
+// Resolves once the reminder is sent and that is on record
+const reminded = s => s.until(() => s.log().includes("Turnaround reminder sent") && fs.readFileSync(s.file("pending-alerts.json"), "utf8").includes("sentKey"), "The reminder was not sent");
+const EVE = { "clock.txt": "2099-05-02T10:00:00" };   // FIRST ends on 3 May
+
 test("the server sends the reminder once, with a direct booking on one side", async t => {
-  const direct = JSON.stringify([{ uid: "d1", name: "Jane Guest", checkin: "2099-05-03", checkout: "2099-05-06" }]);
-  const files = { "clock.txt": "2099-05-02T10:00:00", "bookings.json": direct };
-  const { until, sent, log, file } = await startServer(t, "", files);
-  await until(() => sent().length === 1, "The reminder was not sent");
-  assert.match(sent()[0], /^Same-day turnaround tomorrow\n.*3.* May 2099\n/);
-  assert.ok(!/Jane/.test(sent().join()));
-  assert.match(log(), /Turnaround reminder sent/);
+  const files = { ...EVE, "bookings.json": JSON.stringify([{ uid: "d1", name: "Jane Guest", checkin: "2099-05-03", checkout: "2099-05-06" }]) };
+  const first = await startServer(t, "", files);
+  await reminded(first);
+  assert.strictEqual(first.sent().length, 1);
+  assert.match(first.sent()[0], /^Same-day turnaround tomorrow\n.*3.* May 2099\n/);
+  assert.ok(!/Jane/.test(first.sent().join()));
   // A restart reads the same file and stays quiet
-  const again = await startServer(t, "", { ...files, "pending-alerts.json": fs.readFileSync(file("pending-alerts.json"), "utf8") });
+  const again = await startServer(t, "", { ...files, "pending-alerts.json": fs.readFileSync(first.file("pending-alerts.json"), "utf8") });
   await again.until(() => again.log().includes("[server poll] Done"), "The first read did not finish");
   await new Promise(r => setTimeout(r, 200));
   assert.deepStrictEqual(again.sent(), []);
+});
+
+test("reminders also come from the timer, name the property and survive a broken bookings.json", async t => {
+  const swap = feed(FIRST, ["b", "20990503", "20990506", "Reserved"]);
+  const cache = JSON.stringify({ "2:airbnb": { result: { name: "airbnb", propertyId: 2, success: true, data: swap }, fetchedAt: "2099-05-02T07:00:00Z" } });
+  const s = await startServer(t, "POLL_INTERVAL_MINUTES=0\nPROPERTY_2_NAME=Second\nPROPERTY_2_AIRBNB=https://calendar.example/y.ics\n",
+    { ...EVE, "ical-cache.json": cache, "bookings.json": "not json" }, code => code.replace("10 * 60 * 1000;\nlet reminderTimer", "50;\nlet reminderTimer"));
+  await reminded(s);
+  await new Promise(r => setTimeout(r, 200));   // a few more checks
+  assert.strictEqual(s.sent().length, 1);
+  assert.match(s.sent()[0], /tomorrow\nSecond\n/);
+  assert.ok(!s.log().includes("[bookings]"));   // the timer doesn't repeat the problem
+});
+
+test("repeated checks don't hurry the retries", async t => {
+  const files = { ...EVE, "down": "", "pending-alerts.json": JSON.stringify([{ text: "waiting", until: "2099-06-01" }]) };
+  const s = await startServer(t, "POLL_INTERVAL_MINUTES=0\n", files, code => code.replace("10 * 60 * 1000;\nlet reminderTimer", "20;\nlet reminderTimer"));
+  await s.until(() => s.log().includes("Not sent"), "No first attempt");
+  await new Promise(r => setTimeout(r, 300));
+  assert.strictEqual(s.log().split("Not sent").length - 1, 1);
 });
