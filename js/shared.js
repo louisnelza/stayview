@@ -233,6 +233,17 @@ function findTurnarounds(bookings, gapDaysFor = () => TURNAROUND_GAP_DAYS) {
   return turnarounds;
 }
 
+// The same-day swap that `b` checks out or in on, if it is 1 to `maxDays` days
+// after `from`: { date, days }, or null. A check-out comes first.
+function upcomingSwap(turnarounds, b, from, maxDays) {
+  for (const date of [b.end, b.start]) {
+    const days = nightsBetween(from, date);
+    const entry = turnaroundOn(turnarounds, b.propertyId, localYmd(date));
+    if (days >= 1 && days <= maxDays && entry && entry.type === 'swap') return { date, days };
+  }
+  return null;
+}
+
 // The turnaround entry for one property on one date, or undefined.
 function turnaroundOn(turnarounds, propertyId, dateStr) {
   const days = turnarounds instanceof Map ? turnarounds.get(propertyId) : null;
@@ -456,5 +467,5 @@ function escHtml(s) {
 // ── Node export ───────────────────────────────────────────────
 // Lets server.js reuse the iCal parser. No-op in the browser.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, latestHistoryYear, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
+  module.exports = { parseIcal, parseDate, localYmd, parseYmd, isValidYmd, nightsBetween, datesInRange, takenNights, findGaps, historyMonths, latestHistoryYear, fmtFull, SOURCE_LABELS, PLATFORMS_NOT_CHECKED, checkDirectBookingsBlocked, TURNAROUND_GAP_DAYS, findTurnarounds, upcomingSwap, turnaroundOn, hasTurnaroundOn, countTurnaroundsInMonth, calendarNight, sameCalendarRun };
 }

@@ -604,6 +604,7 @@ function focusBooking(k) {
 
 // ── Bookings list ─────────────────────────────────────────────
 
+const SWAP_WARNING_DAYS = 7;   // how far ahead same-day turnarounds are announced
 const STATUS_ORDER   = { 'checking-out': 0, 'checking-in': 1, 'active': 2, 'upcoming': 3, 'past': 4 };
 const STATUS_HEADING = {
   'checking-out': 'Checking out today',
@@ -664,6 +665,7 @@ function renderBookings() {
   let html = '<div class="bookings-list">';
   let lastStatus = null;
   let blockedSectionShown = false;
+  const swapsShown = new Set();   // one warning per swap, not one per guest
   let i = 0;
 
   for (const b of sorted) {
@@ -694,6 +696,14 @@ function renderBookings() {
       // Before checkin card after a gap — remind host to check unit is ready
       if (status === 'checking-in' && checkinEntry && checkinEntry.type === 'checkin') {
         html += `<div class="turnaround-banner">${icon('arrive')}New guest arriving — confirm the unit is serviced and ready</div>`;
+      }
+      // Same-day swaps in the coming week, so cleaning can be planned (#62)
+      const swap = upcomingSwap(turnaroundDays, b, now, SWAP_WARNING_DAYS);
+      const swapKey = swap && `${b.propertyId}|${localYmd(swap.date)}`;
+      if (swap && !swapsShown.has(swapKey)) {
+        swapsShown.add(swapKey);
+        const when = swap.days === 1 ? 'tomorrow' : `on ${fmtDay(swap.date)}, in ${swap.days} days`;
+        html += `<div class="turnaround-banner">${icon('swap')}Same-day turnaround ${when} — one guest leaves and the next arrives</div>`;
       }
     }
     // Direct booking not blocked on every platform yet (#77)

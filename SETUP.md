@@ -37,7 +37,7 @@ Use 0 to turn this reminder off. Checkout-day and same-day turnaround reminders 
 
 ### Optional: new booking alerts on Telegram
 
-StayView can send you a Telegram message when a new booking comes in. It never includes guest details.
+StayView can send you a Telegram message when a new booking comes in, and the day before one guest leaves and the next arrives. It never includes guest details.
 
 1. In Telegram, message **@BotFather**, send `/newbot` and follow the steps. It gives you a token. Keep it private.
 2. Open your new bot and send it any message.

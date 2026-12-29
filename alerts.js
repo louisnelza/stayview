@@ -1,5 +1,6 @@
 // ── alerts.js ────────────────────────────────────────────────
-// Tells the host about new bookings (#2). Alerts wait in pending-alerts.json
+// Tells the host about new bookings (#2) and, the day before, about same-day
+// turnarounds (#62). Alerts wait in pending-alerts.json
 // until they have been sent, so one isn't lost when the internet is down or
 // StayView restarts; whatever is left is tried again after 5 minutes,
 // then less and less often, down to once an hour.
@@ -9,7 +10,7 @@
 // Never the guest's name, contact details or the booking reference.
 
 const fs = require("fs");
-const { localYmd, SOURCE_LABELS } = require("./js/shared.js");
+const { localYmd, SOURCE_LABELS, findTurnarounds, turnaroundOn } = require("./js/shared.js");
 
 const fmtDay = d => d.toLocaleDateString("en-ZA", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 
@@ -22,6 +23,23 @@ function alertText(source, booking, propertyName) {
     `${fmtDay(start)} to ${fmtDay(end)}`,
     `${nights} night${nights !== 1 ? "s" : ""}`,
   ].filter(Boolean).join("\n");
+}
+
+const REMINDER_FROM_HOUR = 9;   // on the day before, by this computer's clock
+
+// The reminder due now for one property, or null: from 9:00 on the day before
+// one guest leaves and the next arrives. bookings: as parseIcal returns them.
+function turnaroundReminder(propertyId, bookings, propertyName, now = new Date()) {
+  if (now.getHours() < REMINDER_FROM_HOUR) return null;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const day = localYmd(tomorrow);
+  const entry = turnaroundOn(findTurnarounds(bookings), propertyId, day);
+  if (!entry || entry.type !== "swap") return null;
+  return {
+    key: `turnaround|${propertyId}|${day}`,
+    text: ["Same-day turnaround tomorrow", propertyName, fmtDay(tomorrow), "One guest leaves and the next arrives."].filter(Boolean).join("\n"),
+    until: day,
+  };
 }
 
 const RETRY_MS = 5 * 60 * 1000;
@@ -37,8 +55,10 @@ class AlertQueue {
     this.failedRounds = 0;   // in a row, with nothing sent
     this.flushing = null;
     this.pending = [];
+    this.sentKeys = [];      // { sentKey, until }: reminders that must not be sent again
     try {
       const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      this.sentKeys = data.filter(a => a && typeof a.sentKey === "string" && typeof a.until === "string");
       this.pending = data.filter(a => a && typeof a.text === "string" && typeof a.until === "string");
     } catch(e) {
       if (e.code !== "ENOENT") console.warn(`[alerts] Could not read ${filePath}, so any unsent alerts are lost: ${e.message}`);
@@ -47,8 +67,9 @@ class AlertQueue {
 
   // An unsaved queue still works until StayView restarts, so only warn
   save() {
+    this.sentKeys = this.sentKeys.filter(s => s.until > localYmd(new Date()));
     try {
-      fs.writeFileSync(this.filePath + ".tmp", JSON.stringify(this.pending, null, 2));
+      fs.writeFileSync(this.filePath + ".tmp", JSON.stringify([...this.pending, ...this.sentKeys], null, 2));
       fs.renameSync(this.filePath + ".tmp", this.filePath);
     } catch(e) {
       console.warn("[alerts] Could not save unsent alerts:", e.message);
@@ -62,6 +83,15 @@ class AlertQueue {
     const fresh = bookings.filter(b => localYmd(b.end) > localYmd(now));
     if (fresh.length === 0) return;
     for (const b of fresh) this.pending.push({ text: alertText(source, b, propertyName), until: localYmd(b.end) });
+    this.save();
+  }
+
+  // Queue a reminder ({ key, text, until }) unless that key is waiting or was sent
+  addOnce(reminder) {
+    if (!this.getSend()) return;
+    const { key } = reminder;
+    if (this.pending.some(a => a.key === key) || this.sentKeys.some(s => s.sentKey === key)) return;
+    this.pending.push(reminder);
     this.save();
   }
 
@@ -82,7 +112,8 @@ class AlertQueue {
         try {
           await send(next.text);
           this.failedRounds = 0;
-          console.log("[alerts] New booking alert sent");
+          if (next.key) this.sentKeys.push({ sentKey: next.key, until: next.until });
+          console.log(`[alerts] ${next.key ? "Turnaround reminder" : "New booking alert"} sent`);
         } catch(e) {
           console.warn(`[alerts] Not sent: ${e.message}. ${this.pending.length} waiting; will try again.`);
           i++;
@@ -105,4 +136,4 @@ class AlertQueue {
   }
 }
 
-module.exports = { AlertQueue, alertText };
+module.exports = { AlertQueue, alertText, turnaroundReminder };
